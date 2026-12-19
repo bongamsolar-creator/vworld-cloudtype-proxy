@@ -26,6 +26,10 @@ VWorld 프록시 서버 (클라우드타입 Cloudtype 배포용)
                        비어 있으면 /admin 은 404 로 비활성화된다. 코드·로그·응답에 원문이 남지 않는다.
   REVOKED_TOKENS       (선택) 쉼표 구분 목록. 토큰 전체 또는 토큰 ID(6자)를 적으면 만료 전이라도
                        즉시 차단(403 TOKEN_REVOKED)한다.
+  WEB_DIR              (선택) Flutter 웹 빌드 결과 폴더(정적 웹 앱 호스팅). index.html이 있는
+                       폴더여야 한다. 비우면 server.py 위치와 현재 작업 디렉토리 기준으로
+                       ./web, ./build/web 중 index.html이 있는 폴더를 자동으로 고른다.
+                       폴더가 없으면 웹 호스팅은 꺼지고 예전처럼 / 는 동작 확인 JSON을 돌려준다.
 
 이용 토큰
   형식: AIN-{YYYYMMDD}-{ID}-{SIG}  (예: AIN-20270119-A1B2C3-9F8E7D6C5B4A)
@@ -35,8 +39,9 @@ VWorld 프록시 서버 (클라우드타입 Cloudtype 배포용)
   전달: X-App-Token 헤더, Authorization: Bearer <token>, 쿼리 token=<token> 모두 허용.
 
 허용 경로 (앱이 쓰는 것만)
-  GET /                                                     동작 확인
+  GET /                                                     웹 앱 index.html (웹 폴더가 없으면 동작 확인 JSON)
   GET /health                                               동작 확인
+  GET /<파일> (HEAD 가능)                                  웹 앱 정적 파일 (웹 폴더가 있을 때, 기존 API 경로 제외)
   GET /token/check                                          이용 토큰 유효성 확인
   GET /admin                                                이용 토큰 발급 페이지(한국어 HTML)
   POST /admin/issue                                         이용 토큰 발급(JSON/form)
@@ -50,22 +55,28 @@ VWorld 프록시 서버 (클라우드타입 Cloudtype 배포용)
       (앱이 보낸 apiKey는 버리고 서버의 KEPCO_KEY를 apiKey로 채운다.)
 
 그 밖의 경로는 404, GET 외 메서드는 405(OPTIONS 제외, /admin/issue POST 만 예외)로 응답한다.
+웹 폴더가 있으면 GET·HEAD로 정적 웹 앱 파일을 서빙한다(웹 폴더 바깥은 경로 탈출 차단).
 """
 
 import hashlib
 import hmac
 import json
+import mimetypes
 import os
 import re
 import secrets
+import shutil
 import ssl
+import stat
 import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from email.utils import formatdate
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit
+from pathlib import Path
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 
 # ---------------------------------------------------------------------------
 # 설정값
@@ -120,6 +131,58 @@ FORWARDED_RESPONSE_HEADERS = (
     "Last-Modified",
     "Expires",
 )
+
+# ---------------------------------------------------------------------------
+# 정적 웹 앱 호스팅 (Flutter 웹 빌드 결과)
+# ---------------------------------------------------------------------------
+
+# server.py가 있는 폴더. 아래 자동 탐색의 기준 중 하나다(테스트에서 임시 폴더로 바꿔 끼운다).
+SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
+# 자동 탐색 시 server.py 폴더와 현재 작업 디렉토리 아래에서 차례로 찾는 하위 경로
+WEB_DIR_SUBPATHS = ("web", os.path.join("build", "web"))
+# 새 버전 배포 시 브라우저에 즉시 반영되도록 캐시하지 않는 파일들
+NO_CACHE_STATIC_NAMES = frozenset(
+    {"index.html", "flutter_bootstrap.js", "flutter_service_worker.js", "version.json"}
+)
+# 그 밖의 정적 파일 캐시 헤더
+STATIC_CACHE_CONTROL = "public, max-age=3600"
+NO_CACHE_CACHE_CONTROL = "no-cache"
+# 웹 앱 정적 파일 MIME 타입 (Flutter Web + CanvasKit 포함). 표에 없으면 mimetypes로 보완한다.
+STATIC_MIME_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".cjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".map": "application/json; charset=utf-8",
+    ".webmanifest": "application/manifest+json; charset=utf-8",
+    ".wasm": "application/wasm",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+    ".ico": "image/x-icon",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".ttf": "font/ttf",
+    ".otf": "font/otf",
+    ".eot": "application/vnd.ms-fontobject",
+    ".txt": "text/plain; charset=utf-8",
+    ".xml": "application/xml; charset=utf-8",
+    ".bin": "application/octet-stream",
+    ".symbols": "application/octet-stream",
+    ".mp3": "audio/mpeg",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".pdf": "application/pdf",
+}
+# 기존 API 경로가 쓰는 첫 경로 조각. 이 아래 경로는 정적 파일로 넘기지 않고 기존처럼 404(또는 해당 응답)로 둔다.
+API_PATH_FIRST_SEGMENTS = frozenset({"req", "ned", "kepco", "admin", "token", "health"})
 
 CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
@@ -187,6 +250,93 @@ def resolve_port():
     except ValueError:
         return DEFAULT_PORT
     return port if 1 <= port <= 65535 else DEFAULT_PORT
+
+
+# ---------------------------------------------------------------------------
+# 웹 빌드 디렉토리 탐색 / 정적 파일 도우미
+# ---------------------------------------------------------------------------
+
+def get_web_dir_env():
+    return str(os.environ.get("WEB_DIR", "")).strip()
+
+
+def _usable_web_dir(path):
+    """폴더가 있고 index.html이 들어 있으면 실제 경로(심볼릭 링크 해제)를, 아니면 None."""
+    try:
+        real = os.path.realpath(path)
+    except OSError:
+        return None
+    if os.path.isdir(real) and os.path.isfile(os.path.join(real, "index.html")):
+        return real
+    return None
+
+
+def find_web_dir():
+    """정적 웹 앱 호스팅에 쓸 폴더를 찾는다. 없으면 None.
+
+    WEB_DIR 환경변수가 있으면 그 폴더만 본다(우선 사용). 없으면 server.py 폴더와 현재 작업
+    디렉토리 기준으로 ./web, ./build/web 중 index.html이 있는 폴더를 고른다.
+    """
+    explicit = get_web_dir_env()
+    if explicit:
+        path = os.path.expanduser(explicit)
+        if not os.path.isabs(path):
+            path = os.path.join(os.getcwd(), path)
+        return _usable_web_dir(path)
+    for base in (SERVER_DIR, os.getcwd()):
+        for sub in WEB_DIR_SUBPATHS:
+            found = _usable_web_dir(os.path.join(base, sub))
+            if found:
+                return found
+    return None
+
+
+def is_api_path_first_segment(pathname):
+    """기존 API 라우트가 쓰는 첫 경로 조각(/req, /ned, /kepco, /admin, /token, /health 등)인지."""
+    first = str(pathname or "").lstrip("/").split("/", 1)[0]
+    return first in API_PATH_FIRST_SEGMENTS
+
+
+def static_content_type(path):
+    name = os.path.basename(str(path))
+    ext = os.path.splitext(name)[1].lower()
+    if ext in STATIC_MIME_TYPES:
+        return STATIC_MIME_TYPES[ext]
+    guessed, _encoding = mimetypes.guess_type(name)
+    if guessed:
+        if guessed.startswith("text/") and "charset" not in guessed:
+            return guessed + "; charset=utf-8"
+        return guessed
+    return "application/octet-stream"
+
+
+def static_cache_control(path):
+    if os.path.basename(str(path)) in NO_CACHE_STATIC_NAMES:
+        return NO_CACHE_CACHE_CONTROL
+    return STATIC_CACHE_CONTROL
+
+
+def _resolve_inside(base, target):
+    """target을 Path.resolve()한 결과가 base(웹 디렉토리) 안이면 그 Path를, 바깥이면 None."""
+    try:
+        resolved = Path(target).resolve()
+        resolved.relative_to(base)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return resolved
+
+
+def health_payload():
+    """동작 확인 응답(비밀값은 넣지 않는다)."""
+    return {
+        "ok": True,
+        "service": "vworld-proxy",
+        "keyConfigured": bool(get_key()),
+        "kepcoKeyConfigured": bool(get_kepco_key()),
+        "tokenRequired": bool(get_token_secret()),
+        "adminConfigured": bool(get_admin_password()),
+        "webConfigured": bool(find_web_dir()),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -785,17 +935,77 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
             except Exception:  # noqa: BLE001
                 pass
 
-    def _method_not_allowed(self):
+    def _allow_methods(self, pathname):
+        """405 응답의 Allow 헤더 값. 웹 호스팅이 켜져 있으면 정적 파일 경로는 HEAD도 허용한다."""
+        if (
+            find_web_dir() is not None
+            and pathname != "/health"
+            and not is_api_path_first_segment(pathname)
+        ):
+            return "GET, HEAD, OPTIONS"
+        return "GET, OPTIONS"
+
+    def _method_not_allowed(self, allow="GET, OPTIONS"):
         # 요청 본문을 읽지 않고 응답하므로, 남은 본문이 다음 요청으로 해석되지 않게 연결을 닫는다.
         self.close_connection = True
         self._send_json(
             {"error": "method_not_allowed"},
             405,
-            {"Allow": "GET, OPTIONS", "Connection": "close"},
+            {"Allow": allow, "Connection": "close"},
         )
 
+    def _reject_method(self):
+        try:
+            pathname = urlsplit(self.path or "/").path
+        except ValueError:
+            pathname = ""
+        self._method_not_allowed(self._allow_methods(pathname))
+
     def do_HEAD(self):
-        self._method_not_allowed()
+        try:
+            self._handle_head()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:  # noqa: BLE001 - 마지막 안전망
+            safe_log(
+                "unexpected error: %s" % _error_text(exc),
+                get_key(),
+                get_kepco_key(),
+                get_token_secret(),
+                get_admin_password(),
+            )
+            try:
+                self._send_json({"error": "internal_error"}, 500)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _handle_head(self):
+        raw_target = self.path or "/"
+        if len(raw_target) > MAX_URL_LENGTH:
+            return self._send_json({"error": "url_too_long"}, 414)
+        try:
+            pathname = urlsplit(raw_target).path
+        except ValueError:
+            return self._send_json({"error": "not_found"}, 404)
+
+        web_dir = find_web_dir()
+        # 정적 웹 파일만 HEAD를 지원한다. 기존 API 경로(/health, /req, /admin 등)는 기존대로 405.
+        if web_dir is None or pathname == "/health" or is_api_path_first_segment(pathname):
+            return self._method_not_allowed()
+
+        if pathname != "/":
+            ip = client_ip(self.headers, self.client_address)
+            allowed, _remaining = RATE_LIMITER.allow(ip, rate_limit_per_min())
+            if not allowed:
+                return self._send_json(
+                    {
+                        "error": "rate_limited",
+                        "message": "요청이 너무 많습니다. 잠시 후 다시 시도해주세요.",
+                    },
+                    429,
+                    {"Retry-After": str(RATE_WINDOW_SEC)},
+                )
+        return self._serve_static(pathname, web_dir)
 
     def do_POST(self):
         try:
@@ -816,13 +1026,13 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
                 pass
 
     def do_PUT(self):
-        self._method_not_allowed()
+        self._reject_method()
 
     def do_DELETE(self):
-        self._method_not_allowed()
+        self._reject_method()
 
     def do_PATCH(self):
-        self._method_not_allowed()
+        self._reject_method()
 
     # --- GET 처리 ----------------------------------------------------------
 
@@ -840,18 +1050,15 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
             return self._send_json({"error": "not_found"}, 404)
 
         # 1) 동작 확인용 (비밀값은 내보내지 않는다)
-        if pathname == "/" or pathname == "/health":
-            return self._send_json(
-                {
-                    "ok": True,
-                    "service": "vworld-proxy",
-                    "keyConfigured": bool(key),
-                    "kepcoKeyConfigured": bool(get_kepco_key()),
-                    "tokenRequired": bool(get_token_secret()),
-                    "adminConfigured": bool(get_admin_password()),
-                },
-                200,
-            )
+        if pathname == "/health":
+            return self._send_json(health_payload(), 200)
+
+        # 1-1) 웹 앱 첫 화면: 웹 빌드 폴더가 있으면 index.html, 없으면 예전처럼 동작 확인 JSON
+        web_dir = find_web_dir()
+        if pathname == "/":
+            if web_dir is not None:
+                return self._serve_static(pathname, web_dir)
+            return self._send_json(health_payload(), 200)
 
         # 2) IP당 요청 제한
         ip = client_ip(self.headers, self.client_address)
@@ -916,7 +1123,9 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
                 return denied
 
         # 4) 키가 아직 없을 때 원인을 알려준다 (키 값 자체는 없으므로 노출 없음)
-        if not key:
+        #    웹 빌드 폴더가 있으면 정적 파일은 VWORLD_KEY 없이도 서빙하므로 브이월드 API 경로에만 적용한다.
+        is_vworld_api = bool(wmts) or pathname in PASSTHROUGH_PATHS
+        if (web_dir is None or is_vworld_api) and not key:
             return self._send_json(
                 {
                     "error": "VWORLD_KEY_MISSING",
@@ -948,7 +1157,85 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
             safe_log("GET %s" % pathname, key)
             return self._proxy(upstream_target, domain, key, is_tile=False)
 
+        # 7) 웹 앱 정적 파일 (기존 API 경로가 아닌 나머지 경로, 웹 빌드 폴더가 있을 때)
+        if web_dir is not None:
+            return self._serve_static(pathname, web_dir)
+
         return self._send_json({"error": "not_found"}, 404)
+
+    # --- 정적 웹 앱 서빙 ----------------------------------------------------
+
+    def _serve_static(self, pathname, web_dir):
+        """웹 빌드 폴더(web_dir) 안의 정적 파일을 서빙한다. 폴더 바깥은 절대 내주지 않는다."""
+        try:
+            decoded = unquote(pathname or "/", errors="strict")
+        except (UnicodeDecodeError, ValueError):
+            return self._send_json({"error": "not_found"}, 404)
+        if "\x00" in decoded or "\\" in decoded:
+            return self._send_json({"error": "not_found"}, 404)
+
+        base = Path(os.path.realpath(web_dir))
+        rel = decoded.lstrip("/")
+        segments = [segment for segment in rel.split("/") if segment not in ("", ".")]
+        # .. 경로 탈출 시도는 즉시 막는다(해석 전에 거절).
+        if any(segment == ".." for segment in segments):
+            return self._send_json({"error": "forbidden"}, 403)
+        # 숨김 파일(.env, .git 등)은 정적 파일로 내주지 않는다.
+        if any(segment.startswith(".") for segment in segments):
+            return self._send_json({"error": "not_found"}, 404)
+
+        default_index = base / "index.html"
+        if not segments:
+            return self._send_static_file(default_index, base)
+
+        try:
+            resolved = (base.joinpath(*segments)).resolve()
+        except (OSError, RuntimeError):
+            return self._send_json({"error": "not_found"}, 404)
+
+        # Path.resolve() 결과가 웹 디렉토리 바깥이면(바깥을 가리키는 심볼릭 링크 등) 차단한다.
+        try:
+            resolved.relative_to(base)
+        except ValueError:
+            return self._send_json({"error": "forbidden"}, 403)
+
+        if resolved.is_dir():
+            index_in_dir = _resolve_inside(base, resolved / "index.html")
+            if index_in_dir is not None and index_in_dir.is_file():
+                return self._send_static_file(index_in_dir, base)
+        elif resolved.is_file():
+            return self._send_static_file(resolved, base)
+
+        # 콘텐츠가 없는 경로: 기존 API 경로는 404 JSON 유지, 확장자 없는 경로는 SPA 폴백(index.html),
+        # 확장자가 있는 파일이 없으면 404.
+        if is_api_path_first_segment(pathname):
+            return self._send_json({"error": "not_found"}, 404)
+        if not os.path.splitext(segments[-1])[1]:
+            return self._send_static_file(default_index, base)
+        return self._send_json({"error": "not_found"}, 404)
+
+    def _send_static_file(self, file_path, base):
+        resolved = _resolve_inside(base, file_path)
+        if resolved is None:
+            return self._send_json({"error": "forbidden"}, 403)
+        try:
+            handle = open(resolved, "rb")
+        except OSError:
+            return self._send_json({"error": "not_found"}, 404)
+        with handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return self._send_json({"error": "not_found"}, 404)
+            self.send_response(200)
+            for name, value in CORS_HEADERS.items():
+                self.send_header(name, value)
+            self.send_header("Content-Type", static_content_type(resolved))
+            self.send_header("Content-Length", str(info.st_size))
+            self.send_header("Cache-Control", static_cache_control(resolved))
+            self.send_header("Last-Modified", formatdate(info.st_mtime, usegmt=True))
+            self.end_headers()
+            if self.command != "HEAD":
+                shutil.copyfileobj(handle, self.wfile)
 
     def _token_denied(self, raw_query):
         """TOKEN_SECRET이 설정된 경우 이용 토큰을 검사한다.
@@ -975,7 +1262,7 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
 
         # /admin/issue POST만 예외 허용, 그 외 경로 POST는 기존대로 405
         if pathname != ADMIN_ISSUE_PATH:
-            return self._method_not_allowed()
+            return self._method_not_allowed(self._allow_methods(pathname))
 
         admin_password = get_admin_password()
         if not admin_password:
@@ -1219,9 +1506,10 @@ def main():
     token_secret = get_token_secret()
     admin_password = get_admin_password()
     revoked_count = len(get_revoked_tokens())
+    web_dir = find_web_dir()
     log_line(
         "vworld-proxy listening on %s:%d (VWORLD_KEY %s, KEPCO_KEY %s, VWORLD_DOMAIN %s, "
-        "TOKEN_SECRET %s, ADMIN_PASSWORD %s, REVOKED_TOKENS %d)"
+        "TOKEN_SECRET %s, ADMIN_PASSWORD %s, REVOKED_TOKENS %d, WEB_DIR %s)"
         % (
             host,
             port,
@@ -1231,6 +1519,7 @@ def main():
             "set" if token_secret else "NOT set",
             "set" if admin_password else "NOT set",
             revoked_count,
+            web_dir or "NOT found",
         )
     )
     try:
