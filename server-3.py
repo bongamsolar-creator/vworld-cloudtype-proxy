@@ -1,0 +1,1245 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+VWorld 프록시 서버 (클라우드타입 Cloudtype 배포용)
+
+태양광 모듈 배치 앱이 브이월드(VWorld)를 부를 때, 브이월드 인증키를 대신 넣어 주는
+중계 서버다. Cloudflare Worker 판(worker/src/index.js)과 같은 경로·같은 동작을 하며,
+외부 패키지 없이 Python 표준 라이브러리만으로 동작한다.
+
+환경변수
+  VWORLD_KEY           (필수) 브이월드 인증키. 클라우드타입 대시보드의 환경변수로 넣는다.
+                       코드·로그·응답 어디에도 원문이 남지 않는다.
+  VWORLD_DOMAIN        (선택) 브이월드에 등록한 도메인(호스트만, 예: port-0-xxx.sel4.cloudtype.app).
+                       비우면 요청의 Host 헤더를 쓴다.
+  KEPCO_KEY            (선택) 한전(KEPCO) 선로용량 API 인증키. 비우면 /kepco 경로는 503.
+                       코드·로그·응답 어디에도 원문이 남지 않는다.
+  KEPCO_UPSTREAM_ORIGIN (선택, 기본 https://bigdata.kepco.co.kr) 한전 API 원본 주소. 코드 상수를 기본값으로 쓰고
+                       환경변수로도 바꿀 수 있다(보통 비워 둔다).
+  PORT                 (선택) 클라우드타입이 지정한 포트. 없으면 8080.
+                       클라우드타입 배포 설정의 Port 번호와 같은 값이어야 한다.
+  RATE_LIMIT_PER_MIN   (선택, 기본 300) IP당 1분 요청 한도.
+  TOKEN_SECRET         (선택) 이용 토큰 HMAC-SHA256 서명 비밀값. 비어 있으면 토큰 검사 비활성화
+                       (기존처럼 동작). 설정하면 /req/..., /ned/..., /kepco/... 요청에 유효한 이용 토큰이
+                       필수다. 코드·로그·응답 어디에도 원문이 남지 않는다.
+  ADMIN_PASSWORD       (선택) /admin 발급 페이지와 POST /admin/issue 접근용 관리자 비밀번호.
+                       비어 있으면 /admin 은 404 로 비활성화된다. 코드·로그·응답에 원문이 남지 않는다.
+  REVOKED_TOKENS       (선택) 쉼표 구분 목록. 토큰 전체 또는 토큰 ID(6자)를 적으면 만료 전이라도
+                       즉시 차단(403 TOKEN_REVOKED)한다.
+
+이용 토큰
+  형식: AIN-{YYYYMMDD}-{ID}-{SIG}  (예: AIN-20270119-A1B2C3-9F8E7D6C5B4A)
+    YYYYMMDD  만료일(KST 기준 그날 23:59:59까지 유효, 다음 날 00:00:00 KST부터 만료)
+    ID        영숫자 6자
+    SIG       HMAC-SHA256(TOKEN_SECRET, "{YYYYMMDD}:{ID}") 앞 12자리 대문자 hex
+  전달: X-App-Token 헤더, Authorization: Bearer <token>, 쿼리 token=<token> 모두 허용.
+
+허용 경로 (앱이 쓰는 것만)
+  GET /                                                     동작 확인
+  GET /health                                               동작 확인
+  GET /token/check                                          이용 토큰 유효성 확인
+  GET /admin                                                이용 토큰 발급 페이지(한국어 HTML)
+  POST /admin/issue                                         이용 토큰 발급(JSON/form)
+  GET /req/address                                          주소→좌표 (지오코딩)
+  GET /req/data                                             2D 데이터 GetFeature (지적도·용도지역)
+  GET /ned/data/ladfrlList                                  토지임야목록 (토지대장 면적)
+  GET /req/wmts/1.0.0/{layer}/{z}/{y}/{x}.{ext}             위성사진·하이브리드 타일
+      layer: Base, white, midnight, Hybrid, Satellite / ext: png, jpeg, jpg
+      (앱은 키를 경로에 넣지 않는다. 키는 서버가 경로에 채운다.)
+  GET /kepco/dispersedGeneration.do                         한전 선로용량 (분산전원 계통연계)
+      (앱이 보낸 apiKey는 버리고 서버의 KEPCO_KEY를 apiKey로 채운다.)
+
+그 밖의 경로는 404, GET 외 메서드는 405(OPTIONS 제외, /admin/issue POST 만 예외)로 응답한다.
+"""
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import ssl
+import sys
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
+
+# ---------------------------------------------------------------------------
+# 설정값
+# ---------------------------------------------------------------------------
+
+# 브이월드 원본 주소. 로컬 테스트(tests/test_local.py)에서만 가짜 서버 주소로 바꿔 끼운다.
+UPSTREAM_ORIGIN = "https://api.vworld.kr"
+# 한전 선로용량 API 원본 주소와 경로. 로컬 테스트에서만 가짜 서버 주소로 바꿔 끼운다.
+KEPCO_UPSTREAM_ORIGIN = "https://bigdata.kepco.co.kr"
+KEPCO_UPSTREAM_PATH = "/openapi/v1/dispersedGeneration.do"
+KEPCO_PROXY_PATH = "/kepco/dispersedGeneration.do"
+UPSTREAM_TIMEOUT_SEC = 20
+MAX_UPSTREAM_BODY_BYTES = 16 * 1024 * 1024  # 16MB
+
+DEFAULT_PORT = 8080
+DEFAULT_RATE_LIMIT_PER_MIN = 300
+RATE_WINDOW_SEC = 60
+MAX_URL_LENGTH = 8192
+
+# 그대로 api.vworld.kr로 넘기는 경로들 (쿼리 파라미터 보존, key/domain은 서버가 채움)
+PASSTHROUGH_PATHS = frozenset({"/req/address", "/req/data", "/ned/data/ladfrlList"})
+
+# 이용 토큰 / 관리자 경로
+TOKEN_CHECK_PATH = "/token/check"
+ADMIN_PAGE_PATH = "/admin"
+ADMIN_ISSUE_PATH = "/admin/issue"
+KST = timezone(timedelta(hours=9))
+TOKEN_PREFIX = "AIN"
+TOKEN_ID_LENGTH = 6
+TOKEN_SIG_LENGTH = 12
+TOKEN_ID_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+TOKEN_RE = re.compile(r"^AIN-(\d{8})-([A-Za-z0-9]{6})-([0-9A-Fa-f]{12})$")
+TOKEN_ERROR_MESSAGES = {
+    "TOKEN_REQUIRED": "이용 토큰이 필요합니다. 앱 설정에서 이용 토큰을 입력해주세요.",
+    "TOKEN_INVALID": "이용 토큰이 올바르지 않습니다.",
+    "TOKEN_EXPIRED": "이용 기간이 만료되었습니다.",
+    "TOKEN_REVOKED": "사용이 중지된 이용 토큰입니다.",
+}
+MAX_ADMIN_BODY_BYTES = 16 * 1024
+MAX_TOKEN_DAYS = 3650
+
+# WMTS 타일 경로: /req/wmts/1.0.0/{layer}/{z}/{y}/{x}.{ext}
+WMTS_PATH_RE = re.compile(
+    r"^/req/wmts/1\.0\.0/([A-Za-z]+)/(\d{1,2})/(\d{1,8})/(\d{1,8})\.(png|jpeg|jpg)$"
+)
+WMTS_LAYERS = frozenset({"Base", "white", "midnight", "Hybrid", "Satellite"})
+
+FORWARDED_RESPONSE_HEADERS = (
+    "Content-Type",
+    "Cache-Control",
+    "ETag",
+    "Last-Modified",
+    "Expires",
+)
+
+CORS_HEADERS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, X-App-Token, Authorization",
+    "Access-Control-Max-Age": "86400",
+}
+
+_KEY_QUERY_RE = re.compile(r"([?&]key=)[^&\s\"'<>]*", re.IGNORECASE)
+_API_KEY_QUERY_RE = re.compile(r"([?&]apiKey=)[^&\s\"'<>]*", re.IGNORECASE)
+_TOKEN_QUERY_RE = re.compile(r"([?&]token=)[^&\s\"'<>]*", re.IGNORECASE)
+_AIN_TOKEN_RE = re.compile(r"AIN-\d{8}-[A-Za-z0-9]{6}-[0-9A-Fa-f]{12}")
+_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
+_CHARSET_RE = re.compile(r"charset=([A-Za-z0-9._-]+)", re.IGNORECASE)
+
+
+# ---------------------------------------------------------------------------
+# 환경변수
+# ---------------------------------------------------------------------------
+
+def get_key():
+    return str(os.environ.get("VWORLD_KEY", "")).strip()
+
+
+def get_kepco_key():
+    return str(os.environ.get("KEPCO_KEY", "")).strip()
+
+
+def get_kepco_upstream_origin():
+    """한전 API 원본 주소. 환경변수 KEPCO_UPSTREAM_ORIGIN이 있으면 그것을, 없으면 상수를 쓴다."""
+    value = str(os.environ.get("KEPCO_UPSTREAM_ORIGIN", "")).strip()
+    return value or KEPCO_UPSTREAM_ORIGIN
+
+
+def get_configured_domain():
+    return str(os.environ.get("VWORLD_DOMAIN", "")).strip()
+
+
+def get_token_secret():
+    return str(os.environ.get("TOKEN_SECRET", "")).strip()
+
+
+def get_admin_password():
+    return str(os.environ.get("ADMIN_PASSWORD", "")).strip()
+
+
+def get_revoked_tokens():
+    raw = str(os.environ.get("REVOKED_TOKENS", ""))
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def rate_limit_per_min():
+    raw = str(os.environ.get("RATE_LIMIT_PER_MIN", "")).strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_RATE_LIMIT_PER_MIN
+    return value if value > 0 else DEFAULT_RATE_LIMIT_PER_MIN
+
+
+def resolve_port():
+    raw = str(os.environ.get("PORT", "")).strip()
+    try:
+        port = int(raw)
+    except ValueError:
+        return DEFAULT_PORT
+    return port if 1 <= port <= 65535 else DEFAULT_PORT
+
+
+# ---------------------------------------------------------------------------
+# 로그 / 키 마스킹
+# ---------------------------------------------------------------------------
+
+def mask_key(text, *keys):
+    """문자열에 우연히 섞인 인증키(원문·URL 인코딩·key=/apiKey= 형태)를 ***로 가린다.
+
+    keys에는 VWORLD_KEY, KEPCO_KEY 등 가릴 키를 여러 개 넘길 수 있다.
+    """
+    out = str(text)
+    for key in keys:
+        if not key:
+            continue
+        out = out.replace(key, "***")
+        encoded = quote(key, safe="")
+        if encoded and encoded != key:
+            out = out.replace(encoded, "***")
+    out = _KEY_QUERY_RE.sub(r"\1***", out)
+    out = _API_KEY_QUERY_RE.sub(r"\1***", out)
+    out = _TOKEN_QUERY_RE.sub(r"\1***", out)
+    out = _AIN_TOKEN_RE.sub("AIN-***", out)
+    return out
+
+
+def log_line(message):
+    print(message, flush=True)
+
+
+def safe_log(message, *keys):
+    """키를 가린 뒤 한 줄 기록한다."""
+    log_line(mask_key(message, *keys))
+
+
+# ---------------------------------------------------------------------------
+# 요청 해석 도움 함수
+# ---------------------------------------------------------------------------
+
+def normalize_domain(value):
+    """'https://Host:port/' 같은 값을 'host' 형태로 다듬는다. 호스트로 볼 수 없으면 ''."""
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    text = re.sub(r"^https?://", "", text)
+    text = text.split("/", 1)[0]
+    if "@" in text:
+        text = text.rsplit("@", 1)[-1]
+    if text.count(":") == 1:  # host:port
+        text = text.split(":", 1)[0]
+    text = text.rstrip(".")
+    if not text or len(text) > 253 or not _DOMAIN_RE.match(text):
+        return ""
+    return text
+
+
+def resolve_domain(host_header, configured):
+    """VWORLD_DOMAIN이 있으면 그것을, 없으면 요청 Host 헤더를 쓴다."""
+    domain = normalize_domain(configured)
+    if domain:
+        return domain
+    return normalize_domain(host_header)
+
+
+def client_ip(headers, client_address):
+    forwarded = headers.get("X-Forwarded-For") or ""
+    if forwarded.strip():
+        first = forwarded.split(",")[0].strip()
+        if first:
+            return first
+    real_ip = (headers.get("X-Real-IP") or "").strip()
+    if real_ip:
+        return real_ip
+    if client_address:
+        return str(client_address[0])
+    return "unknown"
+
+
+def build_query_string(raw_query, key, domain):
+    """클라이언트 쿼리를 보존하되 key/domain/token은 버리고 서버 값만 넣는다."""
+    pairs = []
+    for name, value in parse_qsl(raw_query or "", keep_blank_values=True):
+        if name.lower() in ("key", "domain", "token"):
+            continue
+        pairs.append((name, value))
+    pairs.append(("key", key))
+    if domain:
+        pairs.append(("domain", domain))
+    return urlencode(pairs)
+
+
+def build_kepco_query_string(raw_query, api_key):
+    """클라이언트 쿼리를 보존하되 apiKey는 버리고 서버의 KEPCO_KEY만 넣는다."""
+    pairs = []
+    for name, value in parse_qsl(raw_query or "", keep_blank_values=True):
+        if name.lower() in ("apikey", "token"):
+            continue
+        pairs.append((name, value))
+    pairs.append(("apiKey", api_key))
+    return urlencode(pairs)
+
+
+def is_text_like(content_type):
+    content_type = (content_type or "").lower()
+    return (
+        "json" in content_type
+        or "text" in content_type
+        or "xml" in content_type
+        or "javascript" in content_type
+        or content_type.startswith("application/x")
+        or content_type == ""
+    )
+
+
+def charset_of(content_type):
+    match = _CHARSET_RE.search(content_type or "")
+    return match.group(1) if match else "utf-8"
+
+
+class RateLimiter:
+    """IP별 1분 요청 수 버킷. 프로세스 안에서만 세는 간단한 보호선."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._buckets = {}  # ip -> (count, reset_monotonic)
+
+    def allow(self, ip, limit):
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._buckets.get(ip)
+            if bucket is None or now >= bucket[1]:
+                self._buckets[ip] = (1, now + RATE_WINDOW_SEC)
+                if len(self._buckets) > 5000:
+                    self._buckets = {
+                        addr: value
+                        for addr, value in self._buckets.items()
+                        if now < value[1]
+                    }
+                    if len(self._buckets) > 5000:
+                        self._buckets.clear()
+                return True, max(0, limit - 1)
+            count = bucket[0] + 1
+            self._buckets[ip] = (count, bucket[1])
+            return count <= limit, max(0, limit - count)
+
+
+RATE_LIMITER = RateLimiter()
+
+
+# ---------------------------------------------------------------------------
+# 이용 토큰 (DB 없는 HMAC-SHA256 서명 토큰)
+#   AIN-{YYYYMMDD}-{ID}-{SIG}
+#   YYYYMMDD: 만료일(KST 기준 그날 23:59:59까지 유효)
+#   ID: 영숫자 6자, SIG: HMAC-SHA256(TOKEN_SECRET, "{YYYYMMDD}:{ID}") 앞 12자리 대문자 hex
+# ---------------------------------------------------------------------------
+
+def now_kst():
+    return datetime.now(KST)
+
+
+def today_kst(now=None):
+    moment = now or now_kst()
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=KST)
+    return moment.astimezone(KST).date()
+
+
+def format_date_iso(value):
+    return value.strftime("%Y-%m-%d")
+
+
+def token_signature(secret, yyyymmdd, token_id):
+    message = ("%s:%s" % (yyyymmdd, token_id)).encode("utf-8")
+    digest = hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+    return digest[:TOKEN_SIG_LENGTH].upper()
+
+
+def generate_token(secret, expiry_date, token_id=None, rand=secrets.choice):
+    """expiresAt 날짜(KST 해당일 23:59:59까지)로 서명된 이용 토큰을 만든다."""
+    if token_id is None:
+        token_id = "".join(rand(TOKEN_ID_ALPHABET) for _ in range(TOKEN_ID_LENGTH))
+    yyyymmdd = expiry_date.strftime("%Y%m%d")
+    sig = token_signature(secret, yyyymmdd, token_id)
+    return "%s-%s-%s-%s" % (TOKEN_PREFIX, yyyymmdd, token_id, sig)
+
+
+def parse_token(token):
+    """토큰 문자열을 (만료일, ID, SIG, 정리된 토큰)으로 푼다. 형식이 틀리면 None."""
+    text = str(token or "").strip()
+    match = TOKEN_RE.match(text)
+    if not match:
+        return None
+    yyyymmdd, token_id, sig = match.groups()
+    try:
+        expiry_date = datetime.strptime(yyyymmdd, "%Y%m%d").date()
+    except ValueError:
+        return None
+    return expiry_date, token_id, sig.upper(), text
+
+
+def is_token_revoked(token, token_id, revoked_entries):
+    token_upper = str(token or "").strip().upper()
+    id_upper = str(token_id or "").strip().upper()
+    for entry in revoked_entries or ():
+        value = str(entry or "").strip()
+        if not value:
+            continue
+        if value.upper() == token_upper:
+            return True
+        if len(value) == TOKEN_ID_LENGTH and value.upper() == id_upper:
+            return True
+    return False
+
+
+def token_error_payload(code):
+    return {
+        "ok": False,
+        "valid": False,
+        "error": code,
+        "message": TOKEN_ERROR_MESSAGES.get(code, code),
+    }
+
+
+def evaluate_token(token, secret=None, revoked=None, now=None):
+    """토큰을 검사해 (HTTP 상태, 응답 JSON)을 돌려준다. 200이면 유효하다."""
+    secret = get_token_secret() if secret is None else secret
+    if not secret:
+        # TOKEN_SECRET 미설정: 토큰 검사 비활성화 (기존처럼 동작)
+        return 200, {"ok": True, "valid": True, "tokenRequired": False}
+    text = str(token or "").strip()
+    if not text:
+        return 401, token_error_payload("TOKEN_REQUIRED")
+    parsed = parse_token(text)
+    if parsed is None:
+        return 401, token_error_payload("TOKEN_INVALID")
+    expiry_date, token_id, sig, clean = parsed
+    expected = token_signature(secret, expiry_date.strftime("%Y%m%d"), token_id)
+    if not hmac.compare_digest(sig, expected):
+        return 401, token_error_payload("TOKEN_INVALID")
+    revoked_entries = get_revoked_tokens() if revoked is None else revoked
+    if is_token_revoked(clean, token_id, revoked_entries):
+        return 403, token_error_payload("TOKEN_REVOKED")
+    today = today_kst(now)
+    if today > expiry_date:
+        return 403, token_error_payload("TOKEN_EXPIRED")
+    days_left = (expiry_date - today).days
+    return 200, {
+        "ok": True,
+        "valid": True,
+        "expiresAt": format_date_iso(expiry_date),
+        "daysLeft": days_left,
+    }
+
+
+def extract_request_token(headers, raw_query):
+    """X-App-Token 헤더 → Authorization: Bearer → 쿼리 token 순으로 추출한다."""
+    header_token = (headers.get("X-App-Token") or "").strip()
+    if header_token:
+        return header_token
+    authorization = (headers.get("Authorization") or "").strip()
+    if authorization:
+        pieces = authorization.split(None, 1)
+        if len(pieces) == 2 and pieces[0].lower() == "bearer" and pieces[1].strip():
+            return pieces[1].strip()
+    for name, value in parse_qsl(raw_query or "", keep_blank_values=True):
+        if name.lower() == "token" and value.strip():
+            return value.strip()
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# 브이월드 업스트림 호출
+# ---------------------------------------------------------------------------
+
+class UpstreamFailure(Exception):
+    """업스트림 응답을 그대로 전달할 수 없을 때(너무 큼 등)."""
+
+    def __init__(self, kind):
+        super().__init__(kind)
+        self.kind = kind
+
+
+def parse_origin(origin):
+    parts = urlsplit(origin)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("invalid upstream origin")
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    return parts.scheme, parts.hostname, port
+
+
+def upstream_headers(domain):
+    headers = {
+        "Accept": "application/json, image/*, */*",
+        "Accept-Encoding": "identity",
+        "Connection": "close",
+        "User-Agent": "vworld-proxy/1.0",
+    }
+    if domain:
+        # 브이월드에 등록한 도메인으로 맞춘다.
+        headers["Referer"] = "https://%s/" % domain
+    return headers
+
+
+def fetch_upstream(origin, target, headers):
+    """
+    브이월드로 GET 요청을 보내고 (status, forwarded_headers, body, is_redirect)를 돌려준다.
+    리다이렉트는 따라가지 않는다(http.client는 자동으로 따라가지 않는다).
+    """
+    scheme, host, port = parse_origin(origin)
+    if scheme == "https":
+        conn = HTTPSConnection(
+            host, port, timeout=UPSTREAM_TIMEOUT_SEC,
+            context=ssl.create_default_context(),
+        )
+    else:
+        conn = HTTPConnection(host, port, timeout=UPSTREAM_TIMEOUT_SEC)
+    try:
+        conn.request("GET", target, headers=headers)
+        response = conn.getresponse()
+        status = response.status
+
+        forwarded = {}
+        for name in FORWARDED_RESPONSE_HEADERS:
+            value = response.getheader(name)
+            if value:
+                forwarded[name] = value
+
+        if 300 <= status < 400:
+            # 본문을 읽지 않고 연결을 닫는다.
+            return status, forwarded, b"", True
+
+        body = response.read(MAX_UPSTREAM_BODY_BYTES + 1)
+        if len(body) > MAX_UPSTREAM_BODY_BYTES:
+            raise UpstreamFailure("too_large")
+        return status, forwarded, body, False
+    finally:
+        conn.close()
+
+
+ADMIN_PAGE_HTML = """<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>이용 토큰 발급</title>
+<style>
+ :root { color-scheme: dark; }
+ * { box-sizing: border-box; }
+ body { margin:0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; background:#0b1624; color:#e8f1fb; min-height:100vh; display:flex; justify-content:center; padding:24px 14px; }
+ .wrap { width:100%; max-width:560px; }
+ h1 { font-size:22px; margin:0 0 6px; }
+ p.sub { margin:0 0 18px; color:#9fb3c8; font-size:13.5px; line-height:1.5; }
+ .card { background:#13253a; border:1px solid rgba(255,255,255,0.08); border-radius:16px; padding:18px; box-shadow:0 12px 30px rgba(0,0,0,0.35); }
+ label { display:block; font-size:13px; color:#b9cbe0; margin:0 0 6px; }
+ input { width:100%; height:44px; padding:0 12px; border-radius:10px; border:1px solid rgba(255,255,255,0.14); background:#0a1829; color:#fff; font-size:15px; }
+ input:focus { outline:none; border-color:#4aa3ff; box-shadow:0 0 0 3px rgba(74,163,255,0.22); }
+ .section { margin-top:16px; }
+ .section-title { font-size:12.5px; color:#8fa7bf; margin:0 0 8px; }
+ .btn-row { display:flex; flex-wrap:wrap; gap:8px; }
+ button { cursor:pointer; border:1px solid rgba(255,255,255,0.12); border-radius:10px; background:#1c3a5c; color:#fff; font-size:14px; font-weight:700; padding:10px 14px; }
+ button:hover { background:#24507e; }
+ button:disabled { opacity:0.55; cursor:default; }
+ button.quick { flex:1 1 auto; min-width:96px; }
+ button.primary { background:#1d6fe8; border-color:#1d6fe8; }
+ button.primary:hover { background:#2b7df5; }
+ .direct-row { display:flex; gap:8px; margin-top:8px; }
+ .direct-row input { flex:1; }
+ .direct-row button { flex:0 0 auto; }
+ .message { margin-top:14px; font-size:13.5px; min-height:20px; white-space:pre-line; }
+ .message.error { color:#ff8a8a; }
+ .message.ok { color:#7ddc9a; }
+ .result { display:none; margin-top:16px; padding:14px; border-radius:12px; background:#0a1829; border:1px solid rgba(125,220,154,0.35); }
+ .result.show { display:block; }
+ .token-box { display:flex; gap:8px; align-items:center; margin:6px 0 10px; }
+ .token { flex:1; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:16px; font-weight:700; letter-spacing:0.4px; color:#fff; background:#13253a; border:1px solid rgba(255,255,255,0.12); border-radius:10px; padding:11px 12px; word-break:break-all; user-select:all; }
+ .meta { font-size:13px; color:#b9cbe0; line-height:1.7; }
+ .meta b { color:#fff; }
+ .note { margin-top:14px; font-size:12px; color:#7f97ae; line-height:1.55; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>🔑 이용 토큰 발급</h1>
+  <p class="sub">클라우드타입 중계서버의 이용 토큰을 발급합니다.<br>발급된 토큰은 앱의 <b>설정 → 이용 토큰 설정</b>에 입력하세요.</p>
+  <div class="card">
+    <label for="password">관리자 비밀번호</label>
+    <input id="password" type="password" placeholder="ADMIN_PASSWORD" autocomplete="current-password">
+
+    <div class="section">
+      <div class="section-title">빠른 기간 선택</div>
+      <div class="btn-row">
+        <button class="quick" data-days="1">1일(체험)</button>
+        <button class="quick" data-days="7">7일</button>
+        <button class="quick" data-days="30">30일(1개월)</button>
+        <button class="quick" data-days="90">90일(3개월)</button>
+        <button class="quick" data-days="365">365일(1년)</button>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="section-title">직접 만료일 지정</div>
+      <div class="direct-row">
+        <input id="expiresAt" type="date">
+        <button class="primary" id="issueDirect">지정일 발급</button>
+      </div>
+    </div>
+
+    <div id="message" class="message"></div>
+
+    <div id="result" class="result">
+      <div class="section-title">발급된 이용 토큰</div>
+      <div class="token-box">
+        <div id="token" class="token"></div>
+        <button class="primary" id="copyButton">복사</button>
+      </div>
+      <div class="meta">만료일: <b id="expiresAtText"></b><br>남은 일수: <b id="daysLeftText"></b></div>
+    </div>
+  </div>
+  <div class="note">· 토큰은 발급일 기준 지정한 일수 뒤 날짜의 23:59:59(한국시간)까지 유효합니다.<br>· 서버에 TOKEN_SECRET 이 설정된 경우에만 데이터 요청에 토큰이 필요합니다.<br>· 토큰을 잃어버리면 같은 기간으로 새로 발급받고, 기존 토큰은 서버의 REVOKED_TOKENS 로 차단할 수 있습니다.</div>
+</div>
+<script>
+(function () {
+  var passwordEl = document.getElementById('password');
+  var expiresEl = document.getElementById('expiresAt');
+  var messageEl = document.getElementById('message');
+  var resultEl = document.getElementById('result');
+  var tokenEl = document.getElementById('token');
+  var expiresTextEl = document.getElementById('expiresAtText');
+  var daysLeftTextEl = document.getElementById('daysLeftText');
+  var copyButton = document.getElementById('copyButton');
+  var buttons = Array.prototype.slice.call(document.querySelectorAll('button'));
+  function setBusy(busy) { buttons.forEach(function (b) { b.disabled = busy; }); }
+  function showMessage(text, kind) {
+    messageEl.textContent = text || '';
+    messageEl.className = 'message' + (kind ? ' ' + kind : '');
+  }
+  function showResult(data) {
+    tokenEl.textContent = data.token;
+    expiresTextEl.textContent = data.expiresAt;
+    daysLeftTextEl.textContent = (data.daysLeft != null ? data.daysLeft + '일' : '');
+    resultEl.classList.add('show');
+    copyButton.textContent = '복사';
+  }
+  async function issue(payload) {
+    var password = passwordEl.value;
+    if (!password) { showMessage('관리자 비밀번호를 입력하세요.', 'error'); passwordEl.focus(); return; }
+    payload.password = password;
+    setBusy(true);
+    showMessage('발급 중...', '');
+    try {
+      var response = await fetch('/admin/issue', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      var data = {};
+      try { data = await response.json(); } catch (e) { data = {}; }
+      if (response.ok && data.ok) {
+        showResult(data);
+        showMessage('이용 토큰이 발급되었습니다.', 'ok');
+      } else {
+        resultEl.classList.remove('show');
+        showMessage(data.message || ('발급 실패 (' + response.status + ')'), 'error');
+      }
+    } catch (e) {
+      showMessage('서버에 연결하지 못했습니다. 잠시 후 다시 시도해주세요.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  }
+  document.querySelectorAll('button.quick').forEach(function (button) {
+    button.addEventListener('click', function () {
+      var days = parseInt(button.getAttribute('data-days'), 10);
+      issue({ days: days });
+    });
+  });
+  document.getElementById('issueDirect').addEventListener('click', function () {
+    if (!expiresEl.value) { showMessage('만료일을 선택하세요.', 'error'); expiresEl.focus(); return; }
+    issue({ expiresAt: expiresEl.value });
+  });
+  passwordEl.addEventListener('keydown', function (event) {
+    if (event.key === 'Enter') { issue({ days: 30 }); }
+  });
+  copyButton.addEventListener('click', async function () {
+    var text = tokenEl.textContent || '';
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      copyButton.textContent = '복사됨';
+    } catch (e) {
+      var range = document.createRange();
+      range.selectNodeContents(tokenEl);
+      var selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      try { document.execCommand('copy'); copyButton.textContent = '복사됨'; } catch (err) { showMessage('직접 선택해서 복사해주세요.', 'error'); }
+    }
+  });
+})();
+</script>
+</body>
+</html>
+"""
+
+
+# ---------------------------------------------------------------------------
+# HTTP 핸들러
+# ---------------------------------------------------------------------------
+
+class VWorldProxyHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "vworld-proxy"
+    sys_version = ""
+
+    # 기본 접근 로그는 요청 줄(쿼리 포함)을 그대로 남기므로 끈다.
+    # 필요한 로그는 경로만, 키를 가려서 남긴다.
+    def log_message(self, format, *args):  # noqa: A002
+        return
+
+    def version_string(self):
+        return "vworld-proxy"
+
+    # --- 응답 도우미 -------------------------------------------------------
+
+    def _send_bytes(self, status, body, content_type=None, extra_headers=None):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(status)
+        for name, value in CORS_HEADERS.items():
+            self.send_header(name, value)
+        if extra_headers:
+            for name, value in extra_headers.items():
+                if name.lower() in ("content-type", "content-length"):
+                    continue
+                if name.lower() in (key.lower() for key in CORS_HEADERS):
+                    continue
+                self.send_header(name, value)
+        if content_type is not None:
+            self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body and self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _send_json(self, payload, status, extra_headers=None):
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        headers = {"Cache-Control": "no-store"}
+        if extra_headers:
+            headers.update(extra_headers)
+        self._send_bytes(status, body, "application/json; charset=utf-8", headers)
+
+    def _send_no_content(self):
+        self.send_response(204)
+        for name, value in CORS_HEADERS.items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    # --- 메서드 ------------------------------------------------------------
+
+    def do_OPTIONS(self):
+        pathname = ""
+        try:
+            pathname = urlsplit(self.path or "/").path
+        except ValueError:
+            pathname = ""
+        if pathname == ADMIN_ISSUE_PATH:
+            # /admin/issue POST만 예외적으로 허용한다.
+            self.send_response(204)
+            for name, value in CORS_HEADERS.items():
+                if name == "Access-Control-Allow-Methods":
+                    value = "GET, POST, OPTIONS"
+                self.send_header(name, value)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self._send_no_content()
+
+    def do_GET(self):
+        try:
+            self._handle_get()
+        except (BrokenPipeError, ConnectionResetError):
+            # 클라이언트가 먼저 연결을 닫은 경우
+            pass
+        except Exception as exc:  # noqa: BLE001 - 마지막 안전망
+            key = get_key()
+            safe_log(
+                "unexpected error: %s" % _error_text(exc),
+                key,
+                get_kepco_key(),
+                get_token_secret(),
+                get_admin_password(),
+            )
+            try:
+                self._send_json({"error": "internal_error"}, 500)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _method_not_allowed(self):
+        # 요청 본문을 읽지 않고 응답하므로, 남은 본문이 다음 요청으로 해석되지 않게 연결을 닫는다.
+        self.close_connection = True
+        self._send_json(
+            {"error": "method_not_allowed"},
+            405,
+            {"Allow": "GET, OPTIONS", "Connection": "close"},
+        )
+
+    def do_HEAD(self):
+        self._method_not_allowed()
+
+    def do_POST(self):
+        try:
+            self._handle_post()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:  # noqa: BLE001 - 마지막 안전망
+            safe_log(
+                "unexpected error: %s" % _error_text(exc),
+                get_key(),
+                get_kepco_key(),
+                get_token_secret(),
+                get_admin_password(),
+            )
+            try:
+                self._send_json({"error": "internal_error"}, 500)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def do_PUT(self):
+        self._method_not_allowed()
+
+    def do_DELETE(self):
+        self._method_not_allowed()
+
+    def do_PATCH(self):
+        self._method_not_allowed()
+
+    # --- GET 처리 ----------------------------------------------------------
+
+    def _handle_get(self):
+        key = get_key()
+        raw_target = self.path or "/"
+
+        if len(raw_target) > MAX_URL_LENGTH:
+            return self._send_json({"error": "url_too_long"}, 414)
+
+        try:
+            parts = urlsplit(raw_target)
+            pathname = parts.path
+        except ValueError:
+            return self._send_json({"error": "not_found"}, 404)
+
+        # 1) 동작 확인용 (비밀값은 내보내지 않는다)
+        if pathname == "/" or pathname == "/health":
+            return self._send_json(
+                {
+                    "ok": True,
+                    "service": "vworld-proxy",
+                    "keyConfigured": bool(key),
+                    "kepcoKeyConfigured": bool(get_kepco_key()),
+                    "tokenRequired": bool(get_token_secret()),
+                    "adminConfigured": bool(get_admin_password()),
+                },
+                200,
+            )
+
+        # 2) IP당 요청 제한
+        ip = client_ip(self.headers, self.client_address)
+        allowed, _remaining = RATE_LIMITER.allow(ip, rate_limit_per_min())
+        if not allowed:
+            return self._send_json(
+                {
+                    "error": "rate_limited",
+                    "message": "요청이 너무 많습니다. 잠시 후 다시 시도해주세요.",
+                },
+                429,
+                {"Retry-After": str(RATE_WINDOW_SEC)},
+            )
+
+        # 2-1) 이용 토큰 유효성 확인
+        if pathname == TOKEN_CHECK_PATH:
+            secret = get_token_secret()
+            if not secret:
+                return self._send_json({"ok": True, "valid": True, "tokenRequired": False}, 200)
+            token = extract_request_token(self.headers, parts.query)
+            status, payload = evaluate_token(token, secret=secret)
+            return self._send_json(payload, status)
+
+        # 2-2) 관리자 발급 페이지 (ADMIN_PASSWORD 미설정 시 404)
+        if pathname == ADMIN_PAGE_PATH:
+            if not get_admin_password():
+                return self._send_json({"error": "not_found"}, 404)
+            return self._send_bytes(
+                200,
+                ADMIN_PAGE_HTML,
+                "text/html; charset=utf-8",
+                {"Cache-Control": "no-store"},
+            )
+
+        # 3) 한전 선로용량 API 중계 (브이월드 키와 별개로 KEPCO_KEY를 쓴다)
+        if pathname == KEPCO_PROXY_PATH:
+            denied = self._token_denied(parts.query)
+            if denied is not None:
+                return denied
+            kepco_key = get_kepco_key()
+            if not kepco_key:
+                return self._send_json({"ok": False, "error": "KEPCO_KEY not configured"}, 503)
+            query = build_kepco_query_string(parts.query, kepco_key)
+            upstream_target = "%s?%s" % (KEPCO_UPSTREAM_PATH, query)
+            # 로그에는 키가 들어가는 업스트림 주소를 찍지 않는다.
+            safe_log("GET %s" % pathname, key, kepco_key)
+            return self._proxy(
+                upstream_target,
+                "",
+                kepco_key,
+                is_tile=False,
+                origin=get_kepco_upstream_origin(),
+                extra_keys=(key,),
+            )
+
+        # 3-1) 브이월드 데이터·타일 요청은 TOKEN_SECRET 설정 시 유효한 토큰이 필요하다.
+        wmts = WMTS_PATH_RE.match(pathname)
+        wmts_layer_valid = bool(wmts and wmts.group(1) in WMTS_LAYERS)
+        if pathname in PASSTHROUGH_PATHS or wmts_layer_valid:
+            denied = self._token_denied(parts.query)
+            if denied is not None:
+                return denied
+
+        # 4) 키가 아직 없을 때 원인을 알려준다 (키 값 자체는 없으므로 노출 없음)
+        if not key:
+            return self._send_json(
+                {
+                    "error": "VWORLD_KEY_MISSING",
+                    "message": "VWORLD_KEY 환경변수가 설정되지 않았습니다.",
+                },
+                500,
+            )
+
+        domain = resolve_domain(self.headers.get("Host"), get_configured_domain())
+
+        # 5) WMTS 타일: /req/wmts/1.0.0/{layer}/{z}/{y}/{x}.{ext}
+        if wmts:
+            layer, z, y, x, ext = wmts.groups()
+            if layer not in WMTS_LAYERS:
+                return self._send_json({"error": "not_found"}, 404)
+            tile_query = "?domain=%s" % quote(domain, safe="") if domain else ""
+            upstream_target = (
+                "/req/wmts/1.0.0/%s/%s/%s/%s/%s.%s%s"
+                % (quote(key, safe=""), layer, z, y, x, ext, tile_query)
+            )
+            # 로그에는 키가 들어가는 업스트림 주소를 찍지 않는다.
+            safe_log("GET %s (wmts %s)" % (pathname, layer), key)
+            return self._proxy(upstream_target, domain, key, is_tile=True)
+
+        # 6) 지오코딩 / 데이터 / 토지대장
+        if pathname in PASSTHROUGH_PATHS:
+            query = build_query_string(parts.query, key, domain)
+            upstream_target = "%s?%s" % (pathname, query)
+            safe_log("GET %s" % pathname, key)
+            return self._proxy(upstream_target, domain, key, is_tile=False)
+
+        return self._send_json({"error": "not_found"}, 404)
+
+    def _token_denied(self, raw_query):
+        """TOKEN_SECRET이 설정된 경우 이용 토큰을 검사한다.
+
+        통과하면 None, 실패하면 오류 응답을 보내고 True를 돌려준다.
+        """
+        secret = get_token_secret()
+        if not secret:
+            return None
+        token = extract_request_token(self.headers, raw_query)
+        status, payload = evaluate_token(token, secret=secret)
+        if status == 200:
+            return None
+        self._send_json(payload, status)
+        return True
+
+    # --- POST /admin/issue -------------------------------------------------
+
+    def _handle_post(self):
+        try:
+            pathname = urlsplit(self.path or "/").path
+        except ValueError:
+            return self._send_json({"error": "not_found"}, 404)
+
+        # /admin/issue POST만 예외 허용, 그 외 경로 POST는 기존대로 405
+        if pathname != ADMIN_ISSUE_PATH:
+            return self._method_not_allowed()
+
+        admin_password = get_admin_password()
+        if not admin_password:
+            self.close_connection = True
+            return self._send_json({"error": "not_found"}, 404, {"Connection": "close"})
+
+        ip = client_ip(self.headers, self.client_address)
+        allowed, _remaining = RATE_LIMITER.allow(ip, rate_limit_per_min())
+        if not allowed:
+            self.close_connection = True
+            return self._send_json(
+                {
+                    "ok": False,
+                    "error": "rate_limited",
+                    "message": "요청이 너무 많습니다. 잠시 후 다시 시도해주세요.",
+                },
+                429,
+                {"Retry-After": str(RATE_WINDOW_SEC), "Connection": "close"},
+            )
+
+        body_text = self._read_request_body()
+        if body_text is None:
+            self.close_connection = True
+            return self._send_json(
+                {"ok": False, "error": "BODY_TOO_LARGE", "message": "요청 본문이 너무 큽니다."},
+                413,
+                {"Connection": "close"},
+            )
+
+        data = self._parse_admin_body(body_text)
+        if data is None:
+            return self._send_json(
+                {"ok": False, "error": "INVALID_REQUEST", "message": "요청 형식이 올바르지 않습니다."},
+                400,
+            )
+
+        password = str(data.get("password", "") or "")
+        if not password or not hmac.compare_digest(password, admin_password):
+            safe_log(
+                "POST /admin/issue refused: invalid password",
+                get_token_secret(),
+                admin_password,
+                get_key(),
+                get_kepco_key(),
+            )
+            return self._send_json(
+                {"ok": False, "error": "INVALID_PASSWORD", "message": "관리자 비밀번호가 올바르지 않습니다."},
+                401,
+            )
+
+        secret = get_token_secret()
+        if not secret:
+            return self._send_json(
+                {
+                    "ok": False,
+                    "error": "TOKEN_SECRET_MISSING",
+                    "message": "TOKEN_SECRET 환경변수가 설정되지 않아 토큰을 발급할 수 없습니다.",
+                },
+                503,
+            )
+
+        today = today_kst()
+        raw_expires = data.get("expiresAt", data.get("expires_at"))
+        raw_days = data.get("days")
+        expiry_date = None
+        days_value = None
+        if raw_expires is not None and str(raw_expires).strip():
+            text_date = str(raw_expires).strip().replace(".", "-").replace("/", "-")
+            try:
+                if re.fullmatch(r"\d{8}", text_date):
+                    expiry_date = datetime.strptime(text_date, "%Y%m%d").date()
+                else:
+                    expiry_date = datetime.strptime(text_date, "%Y-%m-%d").date()
+            except ValueError:
+                return self._send_json(
+                    {
+                        "ok": False,
+                        "error": "INVALID_EXPIRES_AT",
+                        "message": "만료일 형식이 올바르지 않습니다. (예: 2027-01-19)",
+                    },
+                    400,
+                )
+            if expiry_date < today:
+                return self._send_json(
+                    {
+                        "ok": False,
+                        "error": "INVALID_EXPIRES_AT",
+                        "message": "만료일은 오늘(KST) 이후 날짜여야 합니다.",
+                    },
+                    400,
+                )
+            days_value = (expiry_date - today).days
+        elif raw_days is not None and str(raw_days).strip():
+            try:
+                days_value = int(str(raw_days).strip())
+            except ValueError:
+                return self._send_json(
+                    {
+                        "ok": False,
+                        "error": "INVALID_DAYS",
+                        "message": "기간(일)은 1 이상의 숫자여야 합니다.",
+                    },
+                    400,
+                )
+            if days_value < 1 or days_value > MAX_TOKEN_DAYS:
+                return self._send_json(
+                    {
+                        "ok": False,
+                        "error": "INVALID_DAYS",
+                        "message": "기간(일)은 1일 이상 %d일 이하여야 합니다." % MAX_TOKEN_DAYS,
+                    },
+                    400,
+                )
+            expiry_date = today + timedelta(days=days_value)
+        else:
+            return self._send_json(
+                {
+                    "ok": False,
+                    "error": "MISSING_PERIOD",
+                    "message": "기간(days) 또는 만료일(expiresAt)을 지정해주세요.",
+                },
+                400,
+            )
+
+        token = generate_token(secret, expiry_date)
+        expires_iso = format_date_iso(expiry_date)
+        safe_log(
+            "POST /admin/issue issued expires=%s" % expires_iso,
+            secret,
+            admin_password,
+            get_key(),
+            get_kepco_key(),
+        )
+        return self._send_json(
+            {
+                "ok": True,
+                "token": token,
+                "expiresAt": expires_iso,
+                "daysLeft": days_value,
+                "days": days_value,
+            },
+            200,
+        )
+
+    def _read_request_body(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            length = 0
+        if length < 0 or length > MAX_ADMIN_BODY_BYTES:
+            return None
+        if length == 0:
+            return ""
+        raw = self.rfile.read(length)
+        return raw.decode("utf-8", errors="replace")
+
+    def _parse_admin_body(self, body_text):
+        text = (body_text or "").strip()
+        if not text:
+            return {}
+        content_type = (self.headers.get("Content-Type") or "").lower()
+        if "application/json" in content_type or text.startswith("{"):
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                return None
+            return parsed if isinstance(parsed, dict) else None
+        try:
+            return dict(parse_qsl(text, keep_blank_values=True))
+        except ValueError:
+            return None
+
+    def _proxy(self, upstream_target, domain, key, is_tile, origin=None, extra_keys=()):
+        mask_keys = (key,) + tuple(extra_keys) + (get_token_secret(), get_admin_password())
+        try:
+            status, forwarded, body, is_redirect = fetch_upstream(
+                origin or UPSTREAM_ORIGIN, upstream_target, upstream_headers(domain)
+            )
+        except UpstreamFailure as exc:
+            safe_log("upstream response too large: %s" % exc.kind, *mask_keys)
+            return self._send_json({"error": "upstream_too_large"}, 502)
+        except (OSError, HTTPException, ValueError) as exc:
+            # 예외 메시지에 업스트림 주소(키 포함)가 섞일 수 있으므로 가린다.
+            safe_log("upstream fetch error: %s" % _error_text(exc), *mask_keys)
+            return self._send_json({"error": "upstream_unreachable"}, 502)
+
+        if is_redirect:
+            return self._send_json({"error": "upstream_redirect"}, 502)
+
+        content_type = forwarded.pop("Content-Type", "") or ""
+
+        if is_tile or not is_text_like(content_type):
+            # 이미지 등 바이너리는 그대로 통과. 키가 본문에 섞일 수 없는 응답이다.
+            out_type = content_type
+            if not out_type:
+                out_type = "application/octet-stream" if is_tile else "text/plain; charset=utf-8"
+            return self._send_bytes(status, body, out_type, forwarded)
+
+        # 텍스트 응답은 키가 섞여 돌아올 수 있으므로 가린 뒤 내보낸다.
+        charset = charset_of(content_type)
+        try:
+            text = body.decode(charset, errors="replace")
+        except LookupError:
+            charset = "utf-8"
+            text = body.decode("utf-8", errors="replace")
+        text = mask_key(text, *mask_keys)
+        try:
+            out_body = text.encode(charset, errors="replace")
+        except LookupError:
+            charset = "utf-8"
+            out_body = text.encode("utf-8", errors="replace")
+        out_type = content_type or "text/plain; charset=utf-8"
+        return self._send_bytes(status, out_body, out_type, forwarded)
+
+
+def _error_text(exc):
+    message = str(exc).strip()
+    return message if message else exc.__class__.__name__
+
+
+# ---------------------------------------------------------------------------
+# 서버 시작
+# ---------------------------------------------------------------------------
+
+def make_server(host="0.0.0.0", port=None):
+    """요청을 받을 서버 객체를 만든다(테스트에서도 쓴다)."""
+    if port is None:
+        port = resolve_port()
+    server = ThreadingHTTPServer((host, port), VWorldProxyHandler)
+    server.daemon_threads = True
+    return server
+
+
+def main():
+    port = resolve_port()
+    host = os.environ.get("HOST", "0.0.0.0").strip() or "0.0.0.0"
+    server = make_server(host, port)
+    key = get_key()
+    kepco_key = get_kepco_key()
+    domain = normalize_domain(get_configured_domain())
+    token_secret = get_token_secret()
+    admin_password = get_admin_password()
+    revoked_count = len(get_revoked_tokens())
+    log_line(
+        "vworld-proxy listening on %s:%d (VWORLD_KEY %s, KEPCO_KEY %s, VWORLD_DOMAIN %s, "
+        "TOKEN_SECRET %s, ADMIN_PASSWORD %s, REVOKED_TOKENS %d)"
+        % (
+            host,
+            port,
+            "set" if key else "NOT set",
+            "set" if kepco_key else "NOT set",
+            domain or "auto from Host",
+            "set" if token_secret else "NOT set",
+            "set" if admin_password else "NOT set",
+            revoked_count,
+        )
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
