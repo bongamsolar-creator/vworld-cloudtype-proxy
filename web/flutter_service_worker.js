@@ -31,14 +31,14 @@ const RESOURCES = {"assets/AssetManifest.bin": "de97ec6e6c48d1a2f8dea1bc22df02d7
 "canvaskit/skwasm_heavy.wasm": "b0be7910760d205ea4e011458df6ee01",
 "favicon.png": "5dcef449791fa27946b3d35ad8803796",
 "flutter.js": "24bc71911b75b5f8135c949e27a2984e",
-"flutter_bootstrap.js": "723b39e4cba20a86988af85a6b49c555",
+"flutter_bootstrap.js": "4c081e78cf9be9dba422a8ec904639c0",
 "icons/Icon-192.png": "ac9a721a12bbc803b44f645561ecb1e1",
 "icons/Icon-512.png": "96e752610906ba2a93c65f8abe1645f1",
 "icons/Icon-maskable-192.png": "c457ef57daa1d16f64b27b786ec2ea3c",
 "icons/Icon-maskable-512.png": "301a7604d45b3e739efc881eb04896ea",
 "index.html": "6ca89fcab49d13fedf72da04402f9d4a",
 "/": "6ca89fcab49d13fedf72da04402f9d4a",
-"main.dart.js": "5167e524c124834095db6342bd8c66eb",
+"main.dart.js": "2f290b6bbc3849291a8fac95c9a4270c",
 "manifest.json": "40a2f5d2a3eb8cc800c3e48977870830",
 "version.json": "703d3c7e291f213d7a258a952203d054"};
 // The application shell files that are downloaded before a service worker can
