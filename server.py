@@ -22,8 +22,9 @@ VWorld 프록시 서버 (클라우드타입 Cloudtype 배포용)
   TOKEN_SECRET         (선택) 이용 토큰 HMAC-SHA256 서명 비밀값. 비어 있으면 토큰 검사 비활성화
                        (기존처럼 동작). 설정하면 /req/..., /ned/..., /kepco/... 요청에 유효한 이용 토큰이
                        필수다. 코드·로그·응답 어디에도 원문이 남지 않는다.
-  ADMIN_PASSWORD       (선택) /admin 발급 페이지와 POST /admin/issue 접근용 관리자 비밀번호.
-                       비어 있으면 /admin 은 404 로 비활성화된다. 코드·로그·응답에 원문이 남지 않는다.
+  ADMIN_PASSWORD       (선택) /admin 발급 페이지와 POST /admin/issue, POST /admin/stats 접근용
+                       관리자 비밀번호. 비어 있으면 /admin 은 404 로 비활성화된다.
+                       코드·로그·응답에 원문이 남지 않는다.
   REVOKED_TOKENS       (선택) 쉼표 구분 목록. 토큰 전체 또는 토큰 ID(6자)를 적으면 만료 전이라도
                        즉시 차단(403 TOKEN_REVOKED)한다.
   WEB_DIR              (선택) Flutter 웹 빌드 결과 폴더(정적 웹 앱 호스팅). index.html이 있는
@@ -43,8 +44,9 @@ VWorld 프록시 서버 (클라우드타입 Cloudtype 배포용)
   GET /health                                               동작 확인
   GET /<파일> (HEAD 가능)                                  웹 앱 정적 파일 (웹 폴더가 있을 때, 기존 API 경로 제외)
   GET /token/check                                          이용 토큰 유효성 확인
-  GET /admin                                                이용 토큰 발급 페이지(한국어 HTML)
-  POST /admin/issue                                         이용 토큰 발급(JSON/form)
+  GET /admin                                                이용 토큰 발급·접속 현황 페이지(한국어 HTML)
+  POST /admin/issue                                         이용 토큰 발급(JSON/form, 관리자 비밀번호 필요)
+  POST /admin/stats                                         접속 현황 조회(JSON, 관리자 비밀번호 필요)
   GET /req/address                                          주소→좌표 (지오코딩)
   GET /req/data                                             2D 데이터 GetFeature (지적도·용도지역)
   GET /ned/data/ladfrlList                                  토지임야목록 (토지대장 면적)
@@ -54,7 +56,8 @@ VWorld 프록시 서버 (클라우드타입 Cloudtype 배포용)
   GET /kepco/dispersedGeneration.do                         한전 선로용량 (분산전원 계통연계)
       (앱이 보낸 apiKey는 버리고 서버의 KEPCO_KEY를 apiKey로 채운다.)
 
-그 밖의 경로는 404, GET 외 메서드는 405(OPTIONS 제외, /admin/issue POST 만 예외)로 응답한다.
+그 밖의 경로는 404, GET 외 메서드는 405(OPTIONS 제외, /admin/issue·/admin/stats POST 만 예외)로 응답한다.
+접속 현황은 서버 메모리에만 쌓이며(서버 재시작 시 초기화), 관리자 비밀번호를 확인한 응답에만 담는다.
 웹 폴더가 있으면 GET·HEAD로 정적 웹 앱 파일을 서빙한다(웹 폴더 바깥은 경로 탈출 차단).
 """
 
@@ -71,6 +74,7 @@ import stat
 import sys
 import threading
 import time
+from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
 from email.utils import formatdate
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
@@ -103,6 +107,7 @@ PASSTHROUGH_PATHS = frozenset({"/req/address", "/req/data", "/ned/data/ladfrlLis
 TOKEN_CHECK_PATH = "/token/check"
 ADMIN_PAGE_PATH = "/admin"
 ADMIN_ISSUE_PATH = "/admin/issue"
+ADMIN_STATS_PATH = "/admin/stats"
 KST = timezone(timedelta(hours=9))
 TOKEN_PREFIX = "AIN"
 TOKEN_ID_LENGTH = 6
@@ -117,6 +122,11 @@ TOKEN_ERROR_MESSAGES = {
 }
 MAX_ADMIN_BODY_BYTES = 16 * 1024
 MAX_TOKEN_DAYS = 3650
+
+# 접속 현황 통계(메모리 전용) 보관 상한
+RECENT_ACTIVITY_MAX = 30      # 최근 활동 로그 보관 건수
+MAX_TRACKED_TOKENS = 500      # 토큰별 사용 현황에 기록할 토큰 최대 수
+MAX_TRACKED_IPS = 2000        # 고유 접속 IP 최대 보관 수
 
 # WMTS 타일 경로: /req/wmts/1.0.0/{layer}/{z}/{y}/{x}.{ext}
 WMTS_PATH_RE = re.compile(
@@ -608,6 +618,257 @@ def extract_request_token(headers, raw_query):
 
 
 # ---------------------------------------------------------------------------
+# 접속 현황 통계 (메모리 전용 — 서버가 재시작되면 초기화)
+#
+#   /admin 페이지의 [접속 현황] 이 POST /admin/stats 로 조회한다(관리자 비밀번호 인증 후).
+#   토큰 ID·만료일·IP 이외의 토큰 원문·인증키·비밀번호는 저장하지 않는다.
+# ---------------------------------------------------------------------------
+
+# 경로 분류: 웹 앱 메인(/)과 앱이 쓰는 API 경로만 집계한다.
+# REQUEST_KIND_LABELS 는 화면 라벨, RECENT_LOG_EXCLUDED_KINDS 는 최근 활동 로그에서 빼는 종류다.
+REQUEST_KIND_LABELS = {
+    "web": "웹 접속",
+    "address": "주소 검색",
+    "data": "지적·용도 조회",
+    "land": "토지대장",
+    "kepco": "한전 선로용량",
+    "tile": "지도 타일",
+    "token_check": "토큰 확인",
+}
+API_REQUEST_KINDS = ("address", "data", "land", "kepco", "tile", "token_check")
+RECENT_LOG_EXCLUDED_KINDS = frozenset({"tile"})
+STATS_MEMORY_NOTE = (
+    "기록은 서버 메모리에만 보관되므로 서버가 재시작되면(무료 플랜은 하루 1회 자동 정지 후 재시작 포함) "
+    "모두 초기화됩니다. 지도 타일 요청은 최근 활동에는 남기지 않고 횟수만 집계합니다."
+)
+
+
+def classify_request_path(pathname):
+    """요청 경로를 접속 현황 종류 키로 바꾼다. 집계 대상이 아니면 빈 문자열."""
+    path = str(pathname or "")
+    if path == "/":
+        return "web"
+    if path == "/req/address":
+        return "address"
+    if path == "/req/data":
+        return "data"
+    if path == "/ned/data/ladfrlList":
+        return "land"
+    if path == KEPCO_PROXY_PATH:
+        return "kepco"
+    if WMTS_PATH_RE.match(path):
+        return "tile"
+    if path == TOKEN_CHECK_PATH:
+        return "token_check"
+    return ""
+
+
+def inspect_token_for_stats(token, secret=None):
+    """통계용으로 토큰에서 (토큰 ID, 만료일 YYYY-MM-DD)를 뽑는다.
+
+    형식이 맞고(TOKEN_SECRET 이 설정된 경우 서명도 유효한) 토큰만 값을 돌려준다.
+    위조·깨진 토큰이 진짜 토큰의 사용 현황에 섞이지 않도록, 아니면 ("", "")를 돌려준다.
+    토큰 원문은 저장하지 않는다.
+    """
+    secret = get_token_secret() if secret is None else secret
+    text = str(token or "").strip()
+    if not text:
+        return "", ""
+    parsed = parse_token(text)
+    if parsed is None:
+        return "", ""
+    expiry_date, token_id, sig, _clean = parsed
+    if secret:
+        expected = token_signature(secret, expiry_date.strftime("%Y%m%d"), token_id)
+        if not hmac.compare_digest(sig, expected):
+            return "", ""
+    return token_id, format_date_iso(expiry_date)
+
+
+def _as_kst(moment):
+    if moment is None:
+        return now_kst()
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=KST)
+    return moment.astimezone(KST)
+
+
+class AccessStats:
+    """스레드 안전한 인메모리 접속 현황.
+
+    - 웹 앱 메인(/) 접속 수: 오늘(KST) / 가동 누적
+    - API 요청 수와 종류별 횟수(주소 검색·지적·용도·토지대장·한전·지도 타일·토큰 확인)
+    - 고유 접속 IP 수: 오늘 / 누적(누적은 최대 MAX_TRACKED_IPS 개, 넘치면 오래된 IP부터 삭제)
+    - 토큰 ID별 사용 현황(첫·마지막 접속 시각, 요청 수, 주소 검색 횟수, 마지막 IP, 만료일)
+    - 최근 활동 로그(deque maxlen=RECENT_ACTIVITY_MAX, 지도 타일 제외)
+    """
+
+    def __init__(self, clock=None):
+        self._lock = threading.Lock()
+        self._clock = clock or now_kst
+        started = _as_kst(self._clock())
+        self._started_at = started
+        self._day = started.date()
+        self._web_today = 0
+        self._web_total = 0
+        self._api_today = 0
+        self._api_total = 0
+        self._kind_today = {}
+        self._kind_total = {}
+        self._ips_today = set()
+        self._ips_total = OrderedDict()  # ip -> True (오래된 순, 상한 초과 시 오래된 것부터 삭제)
+        self._tokens = OrderedDict()     # token_id -> 사용 현황 (오래된 순, 상한 초과 시 삭제)
+        self._recent = deque(maxlen=RECENT_ACTIVITY_MAX)
+
+    def _roll_day_locked(self, day):
+        """KST 날짜가 바뀌면 '오늘' 기준 값을 0으로 되돌린다(누적 값은 유지)."""
+        if day != self._day:
+            self._day = day
+            self._web_today = 0
+            self._api_today = 0
+            self._kind_today = {}
+            self._ips_today = set()
+
+    def record(self, pathname, status, ip="", token_id="", expires_at="", now=None):
+        """요청 1건을 기록한다. pathname 은 쿼리 없는 경로만(주소·토큰 원문을 남기지 않는다)."""
+        kind = classify_request_path(pathname)
+        if not kind:
+            return
+        moment = _as_kst(now if now is not None else self._clock())
+        day = moment.date()
+        time_text = moment.strftime("%Y-%m-%d %H:%M:%S")
+        epoch = moment.timestamp()
+        ip_text = str(ip or "").strip() or "-"
+        token_key = str(token_id or "").strip().upper()
+        try:
+            status_code = int(status)
+        except (TypeError, ValueError):
+            status_code = 0
+
+        with self._lock:
+            self._roll_day_locked(day)
+            if kind == "web":
+                self._web_today += 1
+                self._web_total += 1
+            else:
+                self._api_today += 1
+                self._api_total += 1
+                self._kind_today[kind] = self._kind_today.get(kind, 0) + 1
+                self._kind_total[kind] = self._kind_total.get(kind, 0) + 1
+
+            if ip_text != "-":
+                self._ips_today.add(ip_text)
+                if ip_text in self._ips_total:
+                    self._ips_total.move_to_end(ip_text)
+                else:
+                    self._ips_total[ip_text] = True
+                    while len(self._ips_total) > MAX_TRACKED_IPS:
+                        self._ips_total.popitem(last=False)
+
+            if token_key and kind not in ("web", "token_check"):
+                entry = self._tokens.get(token_key)
+                if entry is None:
+                    entry = {
+                        "tokenId": token_key,
+                        "expiresAt": str(expires_at or "-"),
+                        "firstSeen": time_text,
+                        "lastSeen": time_text,
+                        "_lastSeenTs": epoch,
+                        "requests": 0,
+                        "addressRequests": 0,
+                        "tileRequests": 0,
+                        "lastIp": ip_text,
+                    }
+                    self._tokens[token_key] = entry
+                    while len(self._tokens) > MAX_TRACKED_TOKENS:
+                        self._tokens.popitem(last=False)
+                else:
+                    self._tokens.move_to_end(token_key)
+                    if expires_at:
+                        entry["expiresAt"] = str(expires_at)
+                entry["requests"] += 1
+                entry["lastSeen"] = time_text
+                entry["_lastSeenTs"] = epoch
+                entry["lastIp"] = ip_text
+                if kind == "address":
+                    entry["addressRequests"] += 1
+                if kind == "tile":
+                    entry["tileRequests"] += 1
+
+            if kind not in RECENT_LOG_EXCLUDED_KINDS:
+                self._recent.appendleft(
+                    {
+                        "time": time_text,
+                        "tokenId": token_key or "-",
+                        "kind": REQUEST_KIND_LABELS.get(kind, kind),
+                        "path": str(pathname),
+                        "status": status_code,
+                        "ip": ip_text,
+                    }
+                )
+
+    def snapshot(self, now=None):
+        """화면·API 응답용 복사본. 내부 잠금을 잡고 복사한 뒤 돌려준다."""
+        moment = _as_kst(now if now is not None else self._clock())
+        day = moment.date()
+        with self._lock:
+            self._roll_day_locked(day)
+            by_kind = {}
+            for kind in API_REQUEST_KINDS:
+                by_kind[kind] = {
+                    "label": REQUEST_KIND_LABELS.get(kind, kind),
+                    "today": self._kind_today.get(kind, 0),
+                    "total": self._kind_total.get(kind, 0),
+                }
+            tokens = []
+            ordered_tokens = sorted(
+                self._tokens.values(),
+                key=lambda item: item.get("_lastSeenTs", 0),
+                reverse=True,
+            )
+            for entry in ordered_tokens:
+                tokens.append(
+                    {
+                        "tokenId": entry["tokenId"],
+                        "expiresAt": entry["expiresAt"],
+                        "firstSeen": entry["firstSeen"],
+                        "lastSeen": entry["lastSeen"],
+                        "requests": entry["requests"],
+                        "addressRequests": entry["addressRequests"],
+                        "tileRequests": entry["tileRequests"],
+                        "lastIp": entry["lastIp"],
+                    }
+                )
+            recent = [dict(item) for item in self._recent]
+            uptime = max(0, int((moment - self._started_at).total_seconds()))
+            return {
+                "ok": True,
+                "memoryOnly": True,
+                "note": STATS_MEMORY_NOTE,
+                "serverStartedAt": self._started_at.strftime("%Y-%m-%d %H:%M:%S"),
+                "serverTime": moment.strftime("%Y-%m-%d %H:%M:%S"),
+                "uptimeSeconds": uptime,
+                "today": format_date_iso(day),
+                "web": {"today": self._web_today, "total": self._web_total},
+                "api": {"today": self._api_today, "total": self._api_total},
+                "byKind": by_kind,
+                "uniqueIps": {"today": len(self._ips_today), "total": len(self._ips_total)},
+                "tokens": tokens,
+                "recent": recent,
+                "recentLimit": RECENT_ACTIVITY_MAX,
+            }
+
+
+ACCESS_STATS = AccessStats()
+
+
+def reset_access_stats():
+    """접속 현황을 비운다(테스트·진단용)."""
+    global ACCESS_STATS
+    ACCESS_STATS = AccessStats()
+
+
+# ---------------------------------------------------------------------------
 # 브이월드 업스트림 호출
 # ---------------------------------------------------------------------------
 
@@ -686,7 +947,7 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
  :root { color-scheme: dark; }
  * { box-sizing: border-box; }
  body { margin:0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; background:#0b1624; color:#e8f1fb; min-height:100vh; display:flex; justify-content:center; padding:24px 14px; }
- .wrap { width:100%; max-width:560px; }
+ .wrap { width:100%; max-width:880px; }
  h1 { font-size:22px; margin:0 0 6px; }
  p.sub { margin:0 0 18px; color:#9fb3c8; font-size:13.5px; line-height:1.5; }
  .card { background:#13253a; border:1px solid rgba(255,255,255,0.08); border-radius:16px; padding:18px; box-shadow:0 12px 30px rgba(0,0,0,0.35); }
@@ -715,6 +976,27 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
  .meta { font-size:13px; color:#b9cbe0; line-height:1.7; }
  .meta b { color:#fff; }
  .note { margin-top:14px; font-size:12px; color:#7f97ae; line-height:1.55; }
+ .stats-head { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-top:26px; }
+ .stats-head h2 { font-size:19px; margin:0; }
+ .cards { display:grid; grid-template-columns:repeat(auto-fit, minmax(155px, 1fr)); gap:10px; margin-top:12px; }
+ .stat { background:#13253a; border:1px solid rgba(255,255,255,0.08); border-radius:14px; padding:12px 14px; box-shadow:0 12px 30px rgba(0,0,0,0.25); }
+ .stat .label { font-size:12px; color:#8fa7bf; margin:0 0 6px; }
+ .stat .value { font-size:22px; font-weight:800; color:#fff; line-height:1.25; }
+ .stat .value.small { font-size:14px; font-weight:700; }
+ .stat .sub { font-size:11.5px; color:#9fb3c8; margin-top:5px; line-height:1.45; }
+ .panel { background:#13253a; border:1px solid rgba(255,255,255,0.08); border-radius:16px; padding:16px; margin-top:12px; box-shadow:0 12px 30px rgba(0,0,0,0.35); }
+ .panel h3 { font-size:14px; margin:0 0 4px; color:#dbe9f8; }
+ .panel h3 .hint { font-size:11.5px; color:#7f97ae; font-weight:400; }
+ .table-wrap { overflow-x:auto; margin-top:8px; }
+ table { width:100%; border-collapse:collapse; font-size:12.5px; }
+ th, td { text-align:left; padding:7px 8px; border-bottom:1px solid rgba(255,255,255,0.07); white-space:nowrap; }
+ th { color:#8fa7bf; font-weight:600; font-size:12px; }
+ td.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:12px; }
+ .empty { color:#7f97ae; font-size:13px; padding:12px 4px; }
+ .badge { display:inline-block; padding:1px 7px; border-radius:999px; font-size:11.5px; font-weight:700; }
+ .badge.ok { background:rgba(125,220,154,0.18); color:#7ddc9a; }
+ .badge.warn { background:rgba(255,196,90,0.18); color:#ffc45a; }
+ .badge.bad { background:rgba(255,138,138,0.2); color:#ff8a8a; }
 </style>
 </head>
 <body>
@@ -755,6 +1037,44 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
       <div class="meta">만료일: <b id="expiresAtText"></b><br>남은 일수: <b id="daysLeftText"></b></div>
     </div>
   </div>
+
+  <div class="stats-head">
+    <h2>📊 접속 현황</h2>
+    <button class="primary" id="statsButton">현황 새로고침</button>
+  </div>
+  <div class="note" style="margin-top:4px;">위 <b>관리자 비밀번호</b>를 입력한 상태에서 누르면 접속 현황을 불러옵니다.</div>
+  <div id="statsMessage" class="message"></div>
+  <div id="statsArea" style="display:none;">
+    <div class="cards">
+      <div class="stat"><div class="label">서버 시작 (KST)</div><div class="value small" id="statStarted">-</div><div class="sub" id="statUptime">-</div></div>
+      <div class="stat"><div class="label">웹 앱 접속 (오늘)</div><div class="value" id="statWeb">0</div><div class="sub" id="statWebSub">누적 0</div></div>
+      <div class="stat"><div class="label">API 요청 (오늘)</div><div class="value" id="statApi">0</div><div class="sub" id="statApiSub">누적 0</div></div>
+      <div class="stat"><div class="label">접속 IP (오늘)</div><div class="value" id="statIps">0</div><div class="sub" id="statIpsSub">누적 0</div></div>
+      <div class="stat"><div class="label">지도 타일 (오늘)</div><div class="value" id="statTiles">0</div><div class="sub" id="statTilesSub">누적 0</div></div>
+    </div>
+    <div class="panel">
+      <h3>토큰별 사용 현황</h3>
+      <div class="table-wrap">
+        <table id="tokenTable">
+          <thead><tr><th>토큰 ID</th><th>만료일</th><th>첫 접속</th><th>마지막 접속</th><th>요청 수</th><th>주소 검색</th><th>지도 타일</th><th>마지막 IP</th></tr></thead>
+          <tbody id="tokenBody"></tbody>
+        </table>
+      </div>
+      <div id="tokenEmpty" class="empty" style="display:none;">아직 기록된 토큰 사용이 없습니다.</div>
+    </div>
+    <div class="panel">
+      <h3>최근 활동 <span class="hint">(최신순 최대 30건 · 지도 타일은 횟수만 집계)</span></h3>
+      <div class="table-wrap">
+        <table id="recentTable">
+          <thead><tr><th>시각 (KST)</th><th>토큰</th><th>요청</th><th>경로</th><th>상태</th><th>IP</th></tr></thead>
+          <tbody id="recentBody"></tbody>
+        </table>
+      </div>
+      <div id="recentEmpty" class="empty" style="display:none;">아직 기록된 활동이 없습니다.</div>
+    </div>
+    <div class="note" id="statsNote">· 기록은 서버 메모리에만 보관되므로 서버가 재시작되면(무료 플랜은 하루 1회 자동 정지 후 재시작 포함) 모두 초기화됩니다.<br>· 지도 타일 요청은 최근 활동 표에는 남기지 않고 횟수만 집계합니다.<br>· 접속 현황은 관리자 비밀번호를 확인한 경우에만 표시됩니다.</div>
+  </div>
+
   <div class="note">· 토큰은 발급일 기준 지정한 일수 뒤 날짜의 23:59:59(한국시간)까지 유효합니다.<br>· 서버에 TOKEN_SECRET 이 설정된 경우에만 데이터 요청에 토큰이 필요합니다.<br>· 토큰을 잃어버리면 같은 기간으로 새로 발급받고, 기존 토큰은 서버의 REVOKED_TOKENS 로 차단할 수 있습니다.</div>
 </div>
 <script>
@@ -797,6 +1117,7 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
       if (response.ok && data.ok) {
         showResult(data);
         showMessage('이용 토큰이 발급되었습니다.', 'ok');
+        await loadStats();
       } else {
         resultEl.classList.remove('show');
         showMessage(data.message || ('발급 실패 (' + response.status + ')'), 'error');
@@ -835,6 +1156,135 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
       try { document.execCommand('copy'); copyButton.textContent = '복사됨'; } catch (err) { showMessage('직접 선택해서 복사해주세요.', 'error'); }
     }
   });
+
+  var statsButton = document.getElementById('statsButton');
+  var statsMessageEl = document.getElementById('statsMessage');
+  var statsArea = document.getElementById('statsArea');
+  var tokenBody = document.getElementById('tokenBody');
+  var recentBody = document.getElementById('recentBody');
+  var tokenTable = document.getElementById('tokenTable');
+  var recentTable = document.getElementById('recentTable');
+  var tokenEmpty = document.getElementById('tokenEmpty');
+  var recentEmpty = document.getElementById('recentEmpty');
+  function setStatsMessage(text, kind) {
+    statsMessageEl.textContent = text || '';
+    statsMessageEl.className = 'message' + (kind ? ' ' + kind : '');
+  }
+  function clearChildren(node) { while (node.firstChild) { node.removeChild(node.firstChild); } }
+  function addCell(row, text, className) {
+    var td = document.createElement('td');
+    if (className) { td.className = className; }
+    td.textContent = (text === null || text === undefined) ? '-' : String(text);
+    row.appendChild(td);
+    return td;
+  }
+  function formatUptime(seconds) {
+    var total = parseInt(seconds, 10);
+    if (!isFinite(total) || total < 0) { return ''; }
+    var days = Math.floor(total / 86400);
+    var hours = Math.floor((total % 86400) / 3600);
+    var minutes = Math.floor((total % 3600) / 60);
+    var parts = [];
+    if (days) { parts.push(days + '일'); }
+    if (hours) { parts.push(hours + '시간'); }
+    parts.push(minutes + '분');
+    return '가동 ' + parts.join(' ');
+  }
+  function renderStats(data) {
+    statsArea.style.display = 'block';
+    var web = data.web || {};
+    var api = data.api || {};
+    var ips = data.uniqueIps || {};
+    var byKind = data.byKind || {};
+    var tiles = byKind.tile || {};
+    document.getElementById('statStarted').textContent = data.serverStartedAt || '-';
+    document.getElementById('statUptime').textContent = formatUptime(data.uptimeSeconds) || '-';
+    document.getElementById('statWeb').textContent = String(web.today || 0);
+    document.getElementById('statWebSub').textContent = '누적 ' + (web.total || 0) + '회';
+    document.getElementById('statApi').textContent = String(api.today || 0);
+    var detail = [];
+    ['address', 'data', 'land', 'kepco'].forEach(function (key) {
+      var item = byKind[key];
+      if (item && item.today) { detail.push(item.label.replace('지적·용도 조회', '지적/용도') + ' ' + item.today); }
+    });
+    document.getElementById('statApiSub').textContent = '누적 ' + (api.total || 0) + '회' + (detail.length ? ' · ' + detail.join(' / ') : '');
+    document.getElementById('statIps').textContent = String(ips.today || 0);
+    document.getElementById('statIpsSub').textContent = '누적 ' + (ips.total || 0) + '개';
+    document.getElementById('statTiles').textContent = String(tiles.today || 0);
+    document.getElementById('statTilesSub').textContent = '누적 ' + (tiles.total || 0) + '장';
+
+    clearChildren(tokenBody);
+    var tokens = data.tokens || [];
+    tokens.forEach(function (item) {
+      var row = document.createElement('tr');
+      addCell(row, item.tokenId, 'mono');
+      addCell(row, item.expiresAt, 'mono');
+      addCell(row, item.firstSeen, 'mono');
+      addCell(row, item.lastSeen, 'mono');
+      addCell(row, item.requests);
+      addCell(row, item.addressRequests);
+      addCell(row, item.tileRequests);
+      addCell(row, item.lastIp, 'mono');
+      tokenBody.appendChild(row);
+    });
+    tokenTable.style.display = tokens.length ? '' : 'none';
+    tokenEmpty.style.display = tokens.length ? 'none' : 'block';
+
+    clearChildren(recentBody);
+    var recent = data.recent || [];
+    recent.forEach(function (item) {
+      var row = document.createElement('tr');
+      addCell(row, item.time, 'mono');
+      addCell(row, item.tokenId, 'mono');
+      addCell(row, item.kind);
+      addCell(row, item.path, 'mono');
+      var statusCell = addCell(row, '');
+      var badge = document.createElement('span');
+      var code = parseInt(item.status, 10) || 0;
+      badge.className = 'badge ' + (code >= 500 ? 'bad' : (code >= 400 ? 'warn' : 'ok'));
+      badge.textContent = String(item.status);
+      statusCell.appendChild(badge);
+      addCell(row, item.ip, 'mono');
+      recentBody.appendChild(row);
+    });
+    recentTable.style.display = recent.length ? '' : 'none';
+    recentEmpty.style.display = recent.length ? 'none' : 'block';
+
+    var noteEl = document.getElementById('statsNote');
+    clearChildren(noteEl);
+    noteEl.appendChild(document.createTextNode('· 기준 시각: ' + (data.serverTime || '-') + ' (KST)'));
+    noteEl.appendChild(document.createElement('br'));
+    noteEl.appendChild(document.createTextNode('· ' + (data.note || '기록은 서버 메모리에만 보관되므로 서버가 재시작되면 초기화됩니다.')));
+    noteEl.appendChild(document.createElement('br'));
+    noteEl.appendChild(document.createTextNode('· 접속 현황은 관리자 비밀번호를 확인한 경우에만 표시됩니다.'));
+  }
+  async function loadStats() {
+    var password = passwordEl.value;
+    if (!password) { setStatsMessage('관리자 비밀번호를 입력하세요.', 'error'); passwordEl.focus(); return; }
+    statsButton.disabled = true;
+    setStatsMessage('접속 현황을 불러오는 중...', '');
+    try {
+      var response = await fetch('/admin/stats', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: password })
+      });
+      var data = {};
+      try { data = await response.json(); } catch (e) { data = {}; }
+      if (response.ok && data.ok) {
+        renderStats(data);
+        setStatsMessage('', '');
+      } else {
+        statsArea.style.display = 'none';
+        setStatsMessage(data.message || ('접속 현황을 불러오지 못했습니다 (' + response.status + ')'), 'error');
+      }
+    } catch (e) {
+      setStatsMessage('서버에 연결하지 못했습니다. 잠시 후 다시 시도해주세요.', 'error');
+    } finally {
+      statsButton.disabled = false;
+    }
+  }
+  statsButton.addEventListener('click', loadStats);
 })();
 </script>
 </body>
@@ -903,8 +1353,8 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
             pathname = urlsplit(self.path or "/").path
         except ValueError:
             pathname = ""
-        if pathname == ADMIN_ISSUE_PATH:
-            # /admin/issue POST만 예외적으로 허용한다.
+        if pathname in (ADMIN_ISSUE_PATH, ADMIN_STATS_PATH):
+            # 관리자 POST(/admin/issue, /admin/stats)만 예외적으로 허용한다.
             self.send_response(204)
             for name, value in CORS_HEADERS.items():
                 if name == "Access-Control-Allow-Methods":
@@ -937,6 +1387,8 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
 
     def _allow_methods(self, pathname):
         """405 응답의 Allow 헤더 값. 웹 호스팅이 켜져 있으면 정적 파일 경로는 HEAD도 허용한다."""
+        if pathname in (ADMIN_ISSUE_PATH, ADMIN_STATS_PATH):
+            return "POST, OPTIONS"
         if (
             find_web_dir() is not None
             and pathname != "/health"
@@ -991,7 +1443,7 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
         web_dir = find_web_dir()
         # 정적 웹 파일만 HEAD를 지원한다. 기존 API 경로(/health, /req, /admin 등)는 기존대로 405.
         if web_dir is None or pathname == "/health" or is_api_path_first_segment(pathname):
-            return self._method_not_allowed()
+            return self._method_not_allowed(self._allow_methods(pathname))
 
         if pathname != "/":
             ip = client_ip(self.headers, self.client_address)
@@ -1057,6 +1509,7 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
         web_dir = find_web_dir()
         if pathname == "/":
             if web_dir is not None:
+                self._record_access("/", 200)
                 return self._serve_static(pathname, web_dir)
             return self._send_json(health_payload(), 200)
 
@@ -1073,13 +1526,18 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
                 {"Retry-After": str(RATE_WINDOW_SEC)},
             )
 
+        # 이용 토큰은 접속 현황의 토큰 ID 기록에도 쓴다(원문은 저장·로그하지 않는다).
+        request_token = extract_request_token(self.headers, parts.query)
+
         # 2-1) 이용 토큰 유효성 확인
         if pathname == TOKEN_CHECK_PATH:
             secret = get_token_secret()
             if not secret:
+                self._record_access(pathname, 200)
                 return self._send_json({"ok": True, "valid": True, "tokenRequired": False}, 200)
             token = extract_request_token(self.headers, parts.query)
             status, payload = evaluate_token(token, secret=secret)
+            self._record_access(pathname, status, token=token)
             return self._send_json(payload, status)
 
         # 2-2) 관리자 발급 페이지 (ADMIN_PASSWORD 미설정 시 404)
@@ -1100,12 +1558,13 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
                 return denied
             kepco_key = get_kepco_key()
             if not kepco_key:
+                self._record_access(pathname, 503, token=request_token)
                 return self._send_json({"ok": False, "error": "KEPCO_KEY not configured"}, 503)
             query = build_kepco_query_string(parts.query, kepco_key)
             upstream_target = "%s?%s" % (KEPCO_UPSTREAM_PATH, query)
             # 로그에는 키가 들어가는 업스트림 주소를 찍지 않는다.
             safe_log("GET %s" % pathname, key, kepco_key)
-            return self._proxy(
+            out_status = self._proxy(
                 upstream_target,
                 "",
                 kepco_key,
@@ -1113,6 +1572,8 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
                 origin=get_kepco_upstream_origin(),
                 extra_keys=(key,),
             )
+            self._record_access(pathname, out_status, token=request_token)
+            return
 
         # 3-1) 브이월드 데이터·타일 요청은 TOKEN_SECRET 설정 시 유효한 토큰이 필요하다.
         wmts = WMTS_PATH_RE.match(pathname)
@@ -1126,6 +1587,8 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
         #    웹 빌드 폴더가 있으면 정적 파일은 VWORLD_KEY 없이도 서빙하므로 브이월드 API 경로에만 적용한다.
         is_vworld_api = bool(wmts) or pathname in PASSTHROUGH_PATHS
         if (web_dir is None or is_vworld_api) and not key:
+            if is_vworld_api:
+                self._record_access(pathname, 500, token=request_token)
             return self._send_json(
                 {
                     "error": "VWORLD_KEY_MISSING",
@@ -1140,6 +1603,7 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
         if wmts:
             layer, z, y, x, ext = wmts.groups()
             if layer not in WMTS_LAYERS:
+                self._record_access(pathname, 404, token=request_token)
                 return self._send_json({"error": "not_found"}, 404)
             tile_query = "?domain=%s" % quote(domain, safe="") if domain else ""
             upstream_target = (
@@ -1148,14 +1612,18 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
             )
             # 로그에는 키가 들어가는 업스트림 주소를 찍지 않는다.
             safe_log("GET %s (wmts %s)" % (pathname, layer), key)
-            return self._proxy(upstream_target, domain, key, is_tile=True)
+            out_status = self._proxy(upstream_target, domain, key, is_tile=True)
+            self._record_access(pathname, out_status, token=request_token)
+            return
 
         # 6) 지오코딩 / 데이터 / 토지대장
         if pathname in PASSTHROUGH_PATHS:
             query = build_query_string(parts.query, key, domain)
             upstream_target = "%s?%s" % (pathname, query)
             safe_log("GET %s" % pathname, key)
-            return self._proxy(upstream_target, domain, key, is_tile=False)
+            out_status = self._proxy(upstream_target, domain, key, is_tile=False)
+            self._record_access(pathname, out_status, token=request_token)
+            return
 
         # 7) 웹 앱 정적 파일 (기존 API 경로가 아닌 나머지 경로, 웹 빌드 폴더가 있을 때)
         if web_dir is not None:
@@ -1237,6 +1705,19 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
             if self.command != "HEAD":
                 shutil.copyfileobj(handle, self.wfile)
 
+    def _record_access(self, pathname, status, token="", ip=None):
+        """접속 현황에 요청 1건을 기록한다. 쿼리·토큰 원문·비밀값은 넘기지 않는다."""
+        if ip is None:
+            ip = client_ip(self.headers, self.client_address)
+        token_id, expires_at = inspect_token_for_stats(token)
+        ACCESS_STATS.record(
+            pathname,
+            status,
+            ip=ip,
+            token_id=token_id,
+            expires_at=expires_at,
+        )
+
     def _token_denied(self, raw_query):
         """TOKEN_SECRET이 설정된 경우 이용 토큰을 검사한다.
 
@@ -1249,6 +1730,11 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
         status, payload = evaluate_token(token, secret=secret)
         if status == 200:
             return None
+        try:
+            pathname = urlsplit(self.path or "/").path
+        except ValueError:
+            pathname = ""
+        self._record_access(pathname, status, token=token)
         self._send_json(payload, status)
         return True
 
@@ -1260,8 +1746,8 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
         except ValueError:
             return self._send_json({"error": "not_found"}, 404)
 
-        # /admin/issue POST만 예외 허용, 그 외 경로 POST는 기존대로 405
-        if pathname != ADMIN_ISSUE_PATH:
+        # 관리자 POST(/admin/issue, /admin/stats)만 예외 허용, 그 외 경로 POST는 기존대로 405
+        if pathname not in (ADMIN_ISSUE_PATH, ADMIN_STATS_PATH):
             return self._method_not_allowed(self._allow_methods(pathname))
 
         admin_password = get_admin_password()
@@ -1302,7 +1788,7 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
         password = str(data.get("password", "") or "")
         if not password or not hmac.compare_digest(password, admin_password):
             safe_log(
-                "POST /admin/issue refused: invalid password",
+                "POST %s refused: invalid password" % pathname,
                 get_token_secret(),
                 admin_password,
                 get_key(),
@@ -1312,6 +1798,10 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
                 {"ok": False, "error": "INVALID_PASSWORD", "message": "관리자 비밀번호가 올바르지 않습니다."},
                 401,
             )
+
+        # 관리자 비밀번호를 확인한 경우에만 접속 현황을 돌려준다(메모리 기록, 토큰 원문 없음).
+        if pathname == ADMIN_STATS_PATH:
+            return self._send_json(ACCESS_STATS.snapshot(), 200)
 
         secret = get_token_secret()
         if not secret:
@@ -1443,14 +1933,17 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
             )
         except UpstreamFailure as exc:
             safe_log("upstream response too large: %s" % exc.kind, *mask_keys)
-            return self._send_json({"error": "upstream_too_large"}, 502)
+            self._send_json({"error": "upstream_too_large"}, 502)
+            return 502
         except (OSError, HTTPException, ValueError) as exc:
             # 예외 메시지에 업스트림 주소(키 포함)가 섞일 수 있으므로 가린다.
             safe_log("upstream fetch error: %s" % _error_text(exc), *mask_keys)
-            return self._send_json({"error": "upstream_unreachable"}, 502)
+            self._send_json({"error": "upstream_unreachable"}, 502)
+            return 502
 
         if is_redirect:
-            return self._send_json({"error": "upstream_redirect"}, 502)
+            self._send_json({"error": "upstream_redirect"}, 502)
+            return 502
 
         content_type = forwarded.pop("Content-Type", "") or ""
 
@@ -1459,7 +1952,8 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
             out_type = content_type
             if not out_type:
                 out_type = "application/octet-stream" if is_tile else "text/plain; charset=utf-8"
-            return self._send_bytes(status, body, out_type, forwarded)
+            self._send_bytes(status, body, out_type, forwarded)
+            return status
 
         # 텍스트 응답은 키가 섞여 돌아올 수 있으므로 가린 뒤 내보낸다.
         charset = charset_of(content_type)
@@ -1475,7 +1969,8 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
             charset = "utf-8"
             out_body = text.encode("utf-8", errors="replace")
         out_type = content_type or "text/plain; charset=utf-8"
-        return self._send_bytes(status, out_body, out_type, forwarded)
+        self._send_bytes(status, out_body, out_type, forwarded)
+        return status
 
 
 def _error_text(exc):
