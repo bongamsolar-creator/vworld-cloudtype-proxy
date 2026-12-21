@@ -55,32 +55,40 @@ VWorld 프록시 서버 (클라우드타입 Cloudtype 배포용)
       (앱은 키를 경로에 넣지 않는다. 키는 서버가 경로에 채운다.)
   GET /kepco/dispersedGeneration.do                         한전 선로용량 (분산전원 계통연계)
       (앱이 보낸 apiKey는 버리고 서버의 KEPCO_KEY를 apiKey로 채운다.)
+  GET /api/inverter/sites                                   토큰별 등록 발전소 목록 조회 (이용 토큰 인증)
+  POST /api/inverter/sites                                  토큰별 등록 발전소 목록 저장 (이용 토큰 인증)
+  POST /api/inverter/query                                  인버터 조회 중계 (KACO WMS · SMA Sunny WebBox, 이용 토큰 인증)
+      · 조회 전용 화이트리스트, SSRF(사설·내부망 IP) 차단, 20초 메모리 캐시(force 시 우회)
 
-그 밖의 경로는 404, GET 외 메서드는 405(OPTIONS 제외, /admin/issue·/admin/stats POST 만 예외)로 응답한다.
+그 밖의 경로는 404, GET 외 메서드는 405(OPTIONS 제외, /admin/issue·/admin/stats·/api/inverter/* POST 만 예외)로 응답한다.
 접속 현황은 서버 메모리에만 쌓이며(서버 재시작 시 초기화), 관리자 비밀번호를 확인한 응답에만 담는다.
 웹 폴더가 있으면 GET·HEAD로 정적 웹 앱 파일을 서빙한다(웹 폴더 바깥은 경로 탈출 차단).
 """
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import mimetypes
 import os
 import re
 import secrets
 import shutil
+import socket
 import ssl
 import stat
 import sys
 import threading
 import time
+import xml.etree.ElementTree as ET
 from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
 from email.utils import formatdate
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlencode, urlsplit
+from xml.sax.saxutils import escape as xml_escape
 
 # ---------------------------------------------------------------------------
 # 설정값
@@ -192,7 +200,7 @@ STATIC_MIME_TYPES = {
     ".pdf": "application/pdf",
 }
 # 기존 API 경로가 쓰는 첫 경로 조각. 이 아래 경로는 정적 파일로 넘기지 않고 기존처럼 404(또는 해당 응답)로 둔다.
-API_PATH_FIRST_SEGMENTS = frozenset({"req", "ned", "kepco", "admin", "token", "health"})
+API_PATH_FIRST_SEGMENTS = frozenset({"req", "ned", "kepco", "admin", "token", "health", "api"})
 
 CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
@@ -634,8 +642,9 @@ REQUEST_KIND_LABELS = {
     "kepco": "한전 선로용량",
     "tile": "지도 타일",
     "token_check": "토큰 확인",
+    "inverter": "인버터 조회",
 }
-API_REQUEST_KINDS = ("address", "data", "land", "kepco", "tile", "token_check")
+API_REQUEST_KINDS = ("address", "data", "land", "kepco", "tile", "token_check", "inverter")
 RECENT_LOG_EXCLUDED_KINDS = frozenset({"tile"})
 STATS_MEMORY_NOTE = (
     "기록은 서버 메모리에만 보관되므로 서버가 재시작되면(무료 플랜은 하루 1회 자동 정지 후 재시작 포함) "
@@ -660,6 +669,8 @@ def classify_request_path(pathname):
         return "tile"
     if path == TOKEN_CHECK_PATH:
         return "token_check"
+    if path in (INVERTER_SITES_PATH, INVERTER_QUERY_PATH):
+        return "inverter"
     return ""
 
 
@@ -1293,6 +1304,814 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
 
 
 # ---------------------------------------------------------------------------
+# 인버터 모니터링 중계 (KACO WMS · SMA Sunny WebBox)
+#
+#  · POST /api/inverter/query   현장 인버터 조회를 대신 실행해 JSON으로 돌려준다.
+#      KACO WMS    : http://<host>:<port>/cgi-bin/simpleserver  (SOAP XML)
+#                    조회 명령 1(상태) · 100(발전량) · 27(일 상세) · 28(일 합계) · 29(월 합계)만 허용
+#      SMA WebBox : http://<host>:<port>/rpc  (JSON-RPC)
+#                    GetPlantOverview · GetDevices · GetProcessData만 허용
+#  · GET/POST /api/inverter/sites   이용 토큰 ID별 발전소 목록을 서버 데이터 파일에 보관
+#
+#  SSRF 방어: 호스트를 DNS로 풀어 공인 IP(ipaddress.is_global)인지 확인하고,
+#  연결은 그 IP로 직접 한다(리바인딩 방지). 단위 테스트는 INVERTER_ALLOW_PRIVATE_HOSTS=1 로 허용한다.
+#  같은 요청은 20초 동안 메모리 캐시한다(force: true 면 캐시를 건너뛴다).
+# ---------------------------------------------------------------------------
+
+INVERTER_SITES_PATH = "/api/inverter/sites"
+INVERTER_QUERY_PATH = "/api/inverter/query"
+INVERTER_POST_PATHS = frozenset({INVERTER_SITES_PATH, INVERTER_QUERY_PATH})
+
+INVERTER_CACHE_TTL_SEC = 20
+INVERTER_CACHE_MAX_ENTRIES = 512
+INVERTER_TIMEOUT_SEC = 12
+MAX_INVERTER_BODY_BYTES = 64 * 1024
+MAX_INVERTER_RESPONSE_BYTES = 2 * 1024 * 1024
+INVERTER_MAX_SITES = 50
+INVERTER_ALLOW_PRIVATE_ENV = "INVERTER_ALLOW_PRIVATE_HOSTS"
+INVERTER_DATA_DIR_ENV = "INVERTER_DATA_DIR"
+INVERTER_TYPES = ("kaco_wms", "sma_webbox")
+KACO_ALLOWED_COMMANDS = frozenset({1, 100, 27, 28, 29})
+KACO_STAT_COMMANDS = frozenset({27, 28, 29})
+KACO_MAX_GROUP = 6
+SMA_ALLOWED_PROCS = frozenset({"GetPlantOverview", "GetDevices", "GetProcessData"})
+SMA_PROCESS_DATA_MAX_DEVICES = 5  # 규격상 GetProcessData 한 요청에 최대 5대
+SMA_PROCESS_DATA_MAX_TOTAL = 50
+PRIVATE_HOST_MESSAGE = "클라우드 서버에서는 내부망 IP에 접속할 수 없습니다. DDNS 또는 공인 IP를 입력해 주세요."
+
+KACO_DIO_BITS = {
+    4: "SP3",
+    5: "EmergencyStop",
+    6: "SP2",
+    7: "SP1",
+    8: "IOSMeterRed",
+    9: "IOSMeterYellow",
+    11: "F10",
+    12: "TH3",
+    13: "TH1",
+    20: "CB20",
+    22: "MC21",
+    23: "CB10",
+    27: "PVArray",
+    28: "Grid",
+    31: "Inverter",
+}
+
+KACO_STATUS_INT_TAGS = (
+    "iPVPower", "iPVVoltage", "iPVCurrent", "iPVTemperature", "iPVIradiation",
+    "iWindSpeed", "iPT1000Temp", "iPebbTemp2", "iPebbTemp3", "iInverterTemp",
+    "iCabinetTemp", "iHumidity", "iInvVoltR", "iInvVoltS", "iInvVoltT",
+    "iDCLinkVolt", "iDIOStatus", "iGridPower", "iGridVoltageR", "iGridVoltageS",
+    "iGridVoltageT", "iGridCurrentR", "iGridCurrentS", "iGridCurrentT",
+    "iGridFreq", "iInvCurrentR", "iInvCurrentS", "iInvCurrentT", "iInvFreq",
+)
+
+_INVERTER_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?$")
+_SITE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+_SITE_READONLY_KEYS = ("id", "name", "type", "host", "port", "password")
+
+
+class InverterRelayError(Exception):
+    """인버터 중계 API에서 클라이언트에 돌려 줄 오류."""
+
+    def __init__(self, code, message, status=400):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = status
+
+
+def inverter_allow_private_hosts():
+    return str(os.environ.get(INVERTER_ALLOW_PRIVATE_ENV, "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def get_inverter_data_dir():
+    raw = str(os.environ.get(INVERTER_DATA_DIR_ENV, "")).strip()
+    if raw:
+        path = os.path.expanduser(raw)
+        if not os.path.isabs(path):
+            path = os.path.join(os.getcwd(), path)
+        return path
+    return os.path.join(SERVER_DIR, "data")
+
+
+def get_inverter_sites_file():
+    return os.path.join(get_inverter_data_dir(), "inverter_sites.json")
+
+
+def is_blocked_ip(ip_text):
+    """사설·루프백·링크로컬·CGNAT·미지정·멀티캐스트 등 공인 IP가 아니면 True."""
+    try:
+        addr = ipaddress.ip_address(str(ip_text).strip())
+    except ValueError:
+        return True
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return not addr.is_global
+
+
+def clean_inverter_host(value):
+    text = str(value or "").strip().lower()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    if text.endswith("."):
+        text = text.rstrip(".")
+    if not text or len(text) > 253:
+        raise InverterRelayError("INVALID_HOST", "호스트 주소를 입력해 주세요.", 400)
+    if "://" in text or "/" in text or "@" in text or any(ch.isspace() for ch in text):
+        raise InverterRelayError(
+            "INVALID_HOST",
+            "호스트에는 주소만 입력해 주세요. (예: myplant.iptime.org — http:// 나 경로는 빼고 입력)",
+            400,
+        )
+    if ":" in text:
+        try:
+            ipaddress.IPv6Address(text)
+        except ValueError:
+            raise InverterRelayError("INVALID_HOST", "호스트 형식이 올바르지 않습니다.", 400)
+    elif not _INVERTER_HOST_RE.match(text):
+        raise InverterRelayError("INVALID_HOST", "호스트 형식이 올바르지 않습니다.", 400)
+    return text
+
+
+def clean_inverter_port(value, default):
+    if value is None or str(value).strip() == "":
+        return default
+    try:
+        port = int(str(value).strip())
+    except (TypeError, ValueError):
+        raise InverterRelayError("INVALID_PORT", "포트는 1~65535 사이 숫자여야 합니다.", 400)
+    if port < 1 or port > 65535:
+        raise InverterRelayError("INVALID_PORT", "포트는 1~65535 사이 숫자여야 합니다.", 400)
+    return port
+
+
+def resolve_inverter_target(host, port):
+    """SSRF 방어: 호스트를 검증하고 접속에 쓸 IP 목록을 돌려준다.
+
+    반환값은 (정리된 호스트, [IP...]). 공인 IP가 아니면 InverterRelayError(BLOCKED_HOST).
+    INVERTER_ALLOW_PRIVATE_HOSTS=1 이면 사설·내부망 IP도 허용한다(단위 테스트 전용).
+    """
+    clean_host = clean_inverter_host(host)
+    allow_private = inverter_allow_private_hosts()
+    literal = None
+    try:
+        literal = ipaddress.ip_address(clean_host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        if not allow_private and is_blocked_ip(literal):
+            raise InverterRelayError("BLOCKED_HOST", PRIVATE_HOST_MESSAGE, 400)
+        return clean_host, [str(literal)]
+    if not allow_private and (clean_host == "localhost" or clean_host.endswith(".localhost")):
+        raise InverterRelayError("BLOCKED_HOST", PRIVATE_HOST_MESSAGE, 400)
+    try:
+        infos = socket.getaddrinfo(clean_host, port, type=socket.SOCK_STREAM)
+    except (socket.gaierror, UnicodeError, OSError):
+        raise InverterRelayError("HOST_NOT_FOUND", "호스트 주소를 찾을 수 없습니다: %s" % clean_host, 400)
+    addrs = []
+    for info in infos:
+        addr = str(info[4][0])
+        if addr not in addrs:
+            addrs.append(addr)
+    if not addrs:
+        raise InverterRelayError("HOST_NOT_FOUND", "호스트 주소를 찾을 수 없습니다: %s" % clean_host, 400)
+    if not allow_private:
+        for addr in addrs:
+            if is_blocked_ip(addr):
+                raise InverterRelayError("BLOCKED_HOST", PRIVATE_HOST_MESSAGE, 400)
+    return clean_host, addrs
+
+
+def _inverter_host_header(host, port):
+    host_part = "[%s]" % host if ":" in host else host
+    return host_part if port == 80 else "%s:%d" % (host_part, port)
+
+
+def inverter_http_post(host, port, addrs, path, body_bytes, content_type, timeout=INVERTER_TIMEOUT_SEC):
+    """검증된 IP로 직접 HTTP POST 한다(리다이렉트를 따라가지 않는다)."""
+    last_error = None
+    for addr in addrs:
+        conn = None
+        try:
+            conn = HTTPConnection(addr, port, timeout=timeout)
+            conn.request(
+                "POST",
+                path,
+                body=body_bytes,
+                headers={
+                    "Host": _inverter_host_header(host, port),
+                    "Content-Type": content_type,
+                    "Content-Length": str(len(body_bytes)),
+                    "Accept": "*/*",
+                    "Connection": "close",
+                    "User-Agent": "vworld-proxy-inverter/1.0",
+                },
+            )
+            response = conn.getresponse()
+            data = response.read(MAX_INVERTER_RESPONSE_BYTES + 1)
+            if len(data) > MAX_INVERTER_RESPONSE_BYTES:
+                raise InverterRelayError("RESPONSE_TOO_LARGE", "인버터 응답이 너무 큽니다.", 502)
+            return response.status, (response.getheader("Content-Type") or ""), data
+        except InverterRelayError:
+            raise
+        except (OSError, HTTPException, ValueError) as exc:
+            last_error = exc
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+    if last_error is not None:
+        raise InverterRelayError(
+            "UPSTREAM_UNREACHABLE",
+            "인버터에 연결하지 못했습니다. 호스트·포트와 현장 인터넷 연결을 확인해 주세요.",
+            502,
+        )
+    raise InverterRelayError("UPSTREAM_UNREACHABLE", "인버터에 연결하지 못했습니다.", 502)
+
+
+# --- KACO WMS SOAP ---------------------------------------------------------
+
+def kaco_build_envelope(base_url, code, args=None):
+    parts = [
+        "<soap:Envelope xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance' "
+        "xmlns:xsd='http://www.w3.org/2001/XMLSchema' "
+        "xmlns:soap='http://schemas.xmlsoap.org/soap/envelope/'>",
+        "<soap:Body><talkToDsp xmlns:m='%s'>" % xml_escape(base_url, {"'": "&apos;"}),
+        "<aci_request_code type='int'>%d</aci_request_code>" % code,
+    ]
+    for idx, val in enumerate(list(args or [])[:4], start=1):
+        if val is None:
+            continue
+        if isinstance(val, str):
+            parts.append(
+                "<aci_request_arg%d type='string'>%s</aci_request_arg%d>"
+                % (idx, xml_escape(val), idx)
+            )
+        else:
+            parts.append("<aci_request_arg%d type='int'>%d</aci_request_arg%d>" % (idx, int(val), idx))
+    parts.append("</talkToDsp></soap:Body></soap:Envelope>")
+    return "".join(parts)
+
+
+def _xml_local_name(tag):
+    return str(tag).rsplit("}", 1)[-1]
+
+
+def _xml_node_text(root, name):
+    for el in root.iter():
+        if _xml_local_name(el.tag) == name:
+            return (el.text or "").strip()
+    return None
+
+
+def _xml_int(text, default=0):
+    try:
+        return int(str(text).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def kaco_request(base_url, host, port, addrs, code, args=None, timeout=INVERTER_TIMEOUT_SEC):
+    body = kaco_build_envelope(base_url, code, args).encode("utf-8")
+    status, _ctype, data = inverter_http_post(
+        host, port, addrs, "/cgi-bin/simpleserver", body, "text/xml; charset=utf-8", timeout
+    )
+    if status != 200:
+        raise InverterRelayError("INVERTER_HTTP_ERROR", "인버터가 HTTP %d 응답을 보냈습니다." % status, 502)
+    text = data.decode("utf-8", "replace")
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        raise InverterRelayError("INVALID_RESPONSE", "인버터 응답을 XML로 해석할 수 없습니다.", 502)
+    rc_text = _xml_node_text(root, "aci_response_code")
+    if rc_text is None:
+        raise InverterRelayError("INVALID_RESPONSE", "인버터 SOAP 응답에 응답코드(aci_response_code)가 없습니다.", 502)
+    try:
+        rc = int(rc_text)
+    except ValueError:
+        raise InverterRelayError("INVALID_RESPONSE", "인버터 응답코드가 숫자가 아닙니다.", 502)
+    return rc, root
+
+
+def decode_kaco_faults(hex_str):
+    """szFaultData(16진수 32글자=128bit) → 고장 코드 목록 (wms.jar StatusResponse 기준)."""
+    text = str(hex_str or "").strip()
+    if len(text) < 32:
+        return []
+    out = []
+    for i in range(32):
+        try:
+            val = int(text[i], 16)
+        except ValueError:
+            continue
+        for bit in range(4):
+            if (val >> bit) & 1:
+                fid = i * 4 + bit
+                if 0 <= fid <= 63:
+                    out.append(fid + 1)
+                elif 64 <= fid <= 127:
+                    out.append(fid + 16)
+    return out
+
+
+def kaco_fault_level(fault_ids):
+    if not fault_ids:
+        return 0
+    return 2 if any(fid <= 64 for fid in fault_ids) else 1
+
+
+def parse_kaco_status(root):
+    def f10(name):
+        return _xml_int(_xml_node_text(root, name)) / 10.0
+
+    raw = {n: _xml_int(_xml_node_text(root, n)) for n in KACO_STATUS_INT_TAGS}
+    dio = raw["iDIOStatus"]
+    fault_hex = _xml_node_text(root, "szFaultData") or ""
+    faults = decode_kaco_faults(fault_hex)
+    return {
+        "product_info": _xml_node_text(root, "szProductInfo"),
+        "pv_power_kw": raw["iPVPower"] / 10.0,
+        "pv_voltage_v": raw["iPVVoltage"] / 10.0,
+        "pv_current_a": raw["iPVCurrent"] / 10.0,
+        "pv_temp_c": raw["iPVTemperature"] / 10.0,
+        "pv_irradiation_wm2": raw["iPVIradiation"] / 10.0,
+        "wind_speed": raw["iWindSpeed"] / 10.0,
+        "ambient_temp_c": raw["iPT1000Temp"] / 10.0,
+        "pebb_temp2_c": raw["iPebbTemp2"] / 10.0,
+        "pebb_temp3_c": raw["iPebbTemp3"] / 10.0,
+        "inv_temp_c": raw["iInverterTemp"] / 10.0,
+        "cabinet_temp_c": raw["iCabinetTemp"] / 10.0,
+        "humidity_pct": raw["iHumidity"] / 10.0,
+        "inv_volt_r": raw["iInvVoltR"] / 10.0,
+        "inv_volt_s": raw["iInvVoltS"] / 10.0,
+        "inv_volt_t": raw["iInvVoltT"] / 10.0,
+        "inv_current_r": raw["iInvCurrentR"] / 10.0,
+        "inv_current_s": raw["iInvCurrentS"] / 10.0,
+        "inv_current_t": raw["iInvCurrentT"] / 10.0,
+        "inv_freq_hz": raw["iInvFreq"] / 10.0,
+        "dc_link_volt": raw["iDCLinkVolt"] / 10.0,
+        "grid_power_kw": raw["iGridPower"] / 10.0,
+        "grid_volt_r": raw["iGridVoltageR"] / 10.0,
+        "grid_volt_s": raw["iGridVoltageS"] / 10.0,
+        "grid_volt_t": raw["iGridVoltageT"] / 10.0,
+        "grid_current_r": raw["iGridCurrentR"] / 10.0,
+        "grid_current_s": raw["iGridCurrentS"] / 10.0,
+        "grid_current_t": raw["iGridCurrentT"] / 10.0,
+        "grid_freq_hz": raw["iGridFreq"] / 10.0,
+        "dio_status": dio,
+        "dio_bits": {name: (dio >> bit) & 1 for bit, name in KACO_DIO_BITS.items()},
+        "fault_data_hex": fault_hex,
+        "fault_ids": faults,
+        "fault_level": kaco_fault_level(faults),
+    }
+
+
+def parse_kaco_day_points(root):
+    """command 27 szStatisticsData: 'HHMMvalue,HHMMvalue,...' → [{hour, minute, value}] (값 ÷10)."""
+    raw = _xml_node_text(root, "szStatisticsData") or ""
+    if not raw.strip():
+        return []
+    out = []
+    for part in raw.split(","):
+        token = part.strip()
+        if len(token) <= 4:
+            continue
+        try:
+            hour = int(token[0:2])
+            minute = int(token[2:4])
+            value = float(token[4:]) / 10.0
+        except ValueError:
+            continue
+        if hour < 0 or hour > 23 or minute < 0 or minute > 59:
+            continue
+        out.append({"hour": hour, "minute": minute, "value": value})
+    out.sort(key=lambda p: p["hour"] * 60 + p["minute"])
+    return out
+
+
+# --- SMA Sunny WebBox JSON-RPC ----------------------------------------------
+
+def _try_sma_json_map(text):
+    s = str(text or "")
+    if s.startswith("\ufeff"):
+        s = s[1:]
+    s = s.strip()
+    if len(s) >= 4 and s[:4].upper() == "RPC=":
+        s = s[4:].strip()
+    if not s.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(s)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def sma_build_request(proc, password_md5="", params=None):
+    req = {"version": "1.0", "proc": proc, "id": "1", "format": "JSON"}
+    if password_md5:
+        req["passwd"] = password_md5
+    if params is not None:
+        req["params"] = params
+    return json.dumps(req, ensure_ascii=False, separators=(",", ":"))
+
+
+def sma_call(host, port, addrs, proc, password_md5="", params=None, timeout=INVERTER_TIMEOUT_SEC):
+    """raw JSON POST → 응답이 JSON이 아니거나 4xx/5xx면 RPC=<json> form 으로 1회 재시도."""
+    json_body = sma_build_request(proc, password_md5, params)
+    attempts = (
+        ("application/json; charset=utf-8", json_body.encode("utf-8")),
+        (
+            "application/x-www-form-urlencoded; charset=utf-8",
+            ("RPC=" + quote_plus(json_body)).encode("utf-8"),
+        ),
+    )
+    status = 0
+    text = ""
+    parsed = None
+    for idx, (ctype, body) in enumerate(attempts):
+        status, _resp_ctype, data = inverter_http_post(host, port, addrs, "/rpc", body, ctype, timeout)
+        text = data.decode("utf-8", "replace")
+        parsed = _try_sma_json_map(text)
+        if idx == 0 and (parsed is None or status >= 400):
+            continue
+        break
+    if status != 200:
+        raise InverterRelayError("INVERTER_HTTP_ERROR", "인버터가 HTTP %d 응답을 보냈습니다." % status, 502)
+    if parsed is None:
+        preview = text.strip()[:160]
+        raise InverterRelayError(
+            "INVALID_RESPONSE",
+            "SMA Sunny WebBox 응답을 JSON으로 해석할 수 없습니다. " + ("(%s)" % preview if preview else "(빈 응답)"),
+            502,
+        )
+    if parsed.get("error") is not None:
+        err = parsed.get("error")
+        if isinstance(err, dict):
+            message = str(err.get("message") or err.get("error") or err)
+        else:
+            message = str(err)
+        raise InverterRelayError("SMA_RPC_ERROR", "SMA WebBox 오류: %s" % message, 502)
+    result = parsed.get("result")
+    if not isinstance(result, dict):
+        raise InverterRelayError("INVALID_RESPONSE", "%s 응답에 result가 없습니다." % proc, 502)
+    return result
+
+
+def _as_int(value, label, code="INVALID_ARGS"):
+    if isinstance(value, bool):
+        raise InverterRelayError(code, "%s 값이 올바르지 않습니다." % label, 400)
+    if isinstance(value, int):
+        return value
+    text = str(value if value is not None else "").strip()
+    if not re.fullmatch(r"-?\d{1,10}", text):
+        raise InverterRelayError(code, "%s 값이 올바르지 않습니다." % label, 400)
+    return int(text)
+
+
+def sanitize_sma_process_params(raw_params):
+    if not isinstance(raw_params, dict):
+        raise InverterRelayError("INVALID_PARAMS", "GetProcessData에는 params.devices 목록이 필요합니다.", 400)
+    devices = raw_params.get("devices")
+    if not isinstance(devices, list) or not devices:
+        raise InverterRelayError("INVALID_PARAMS", "GetProcessData에는 params.devices 목록이 필요합니다.", 400)
+    if len(devices) > SMA_PROCESS_DATA_MAX_TOTAL:
+        raise InverterRelayError("INVALID_PARAMS", "한 번에 최대 %d대까지 조회할 수 있습니다." % SMA_PROCESS_DATA_MAX_TOTAL, 400)
+    cleaned = []
+    for item in devices:
+        if not isinstance(item, dict):
+            raise InverterRelayError("INVALID_PARAMS", "devices 항목이 올바르지 않습니다.", 400)
+        key_raw = item.get("key")
+        if not isinstance(key_raw, str):
+            raise InverterRelayError("INVALID_PARAMS", "장치 key가 올바르지 않습니다.", 400)
+        key = key_raw.strip()
+        if not key or len(key) > 128:
+            raise InverterRelayError("INVALID_PARAMS", "장치 key가 올바르지 않습니다.", 400)
+        channels = item.get("channels")
+        if channels is not None:
+            if not isinstance(channels, list) or len(channels) > 64:
+                raise InverterRelayError("INVALID_PARAMS", "channels 목록이 올바르지 않습니다.", 400)
+            clean_channels = []
+            for ch in channels:
+                if not isinstance(ch, str):
+                    raise InverterRelayError("INVALID_PARAMS", "channels 항목이 올바르지 않습니다.", 400)
+                name = ch.strip()
+                if not name or len(name) > 64:
+                    raise InverterRelayError("INVALID_PARAMS", "channels 항목이 올바르지 않습니다.", 400)
+                clean_channels.append(name)
+            channels = clean_channels
+        cleaned.append({"key": key, "channels": channels})
+    return {"devices": cleaned}
+
+
+def sma_process_data(host, port, addrs, password_md5, params):
+    """규격상 최대 5대씩 나눠 GetProcessData를 호출하고 devices 목록을 합친다."""
+    devices = params.get("devices") or []
+    merged = []
+    for start in range(0, len(devices), SMA_PROCESS_DATA_MAX_DEVICES):
+        chunk = devices[start:start + SMA_PROCESS_DATA_MAX_DEVICES]
+        result = sma_call(host, port, addrs, "GetProcessData", password_md5, {"devices": chunk})
+        items = result.get("devices")
+        if isinstance(items, list):
+            merged.extend(items)
+    return {"devices": merged}
+
+
+def build_inverter_request(payload):
+    if not isinstance(payload, dict):
+        raise InverterRelayError("INVALID_REQUEST", "요청 본문은 JSON 객체여야 합니다.", 400)
+    itype = str(payload.get("type") or "").strip().lower()
+    if itype not in INVERTER_TYPES:
+        raise InverterRelayError("INVALID_TYPE", "인버터 종류(type)는 kaco_wms 또는 sma_webbox 중 하나여야 합니다.", 400)
+    host = clean_inverter_host(payload.get("host"))
+    port = clean_inverter_port(payload.get("port"), 81 if itype == "kaco_wms" else 80)
+    force_raw = payload.get("force")
+    force = force_raw is True or str(force_raw).strip().lower() in ("1", "true", "yes", "on")
+    req = {"type": itype, "host": host, "port": port}
+    if itype == "kaco_wms":
+        command = _as_int(payload.get("command"), "command", "COMMAND_NOT_ALLOWED")
+        if command not in KACO_ALLOWED_COMMANDS:
+            raise InverterRelayError(
+                "COMMAND_NOT_ALLOWED",
+                "조회 명령만 허용됩니다 (허용: 1 상태, 100 발전량, 27 일 상세, 28 일 합계, 29 월 합계).",
+                400,
+            )
+        args = []
+        if command in KACO_STAT_COMMANDS:
+            raw_args = payload.get("args")
+            if isinstance(raw_args, list):
+                if len(raw_args) != 4:
+                    raise InverterRelayError("INVALID_ARGS", "통계 조회 args는 [group, year, month, day] 4개여야 합니다.", 400)
+                group, year, month, day = raw_args
+            else:
+                group = payload.get("group")
+                year = payload.get("year")
+                month = payload.get("month")
+                day = payload.get("day", 1)
+            group = _as_int(group, "group")
+            year = _as_int(year, "year")
+            month = _as_int(month, "month")
+            day = _as_int(day, "day")
+            if group < 0 or group > KACO_MAX_GROUP:
+                raise InverterRelayError("INVALID_ARGS", "통계 group은 0~6 사이여야 합니다.", 400)
+            if year < 2000 or year > 2100 or month < 1 or month > 12:
+                raise InverterRelayError("INVALID_ARGS", "날짜(year, month)가 올바르지 않습니다.", 400)
+            try:
+                datetime(year, month, day)
+            except ValueError:
+                raise InverterRelayError("INVALID_ARGS", "날짜(year, month, day)가 올바르지 않습니다.", 400)
+            args = [group, year, month, day]
+        req["command"] = command
+        req["args"] = args
+    else:
+        proc = str(payload.get("proc") or "").strip()
+        if proc not in SMA_ALLOWED_PROCS:
+            raise InverterRelayError(
+                "PROC_NOT_ALLOWED",
+                "조회 프로시저만 허용됩니다 (GetPlantOverview, GetDevices, GetProcessData).",
+                400,
+            )
+        password = str(payload.get("password") or "").strip()
+        if len(password) > 128:
+            raise InverterRelayError("INVALID_PASSWORD", "WebBox 비밀번호가 너무 깁니다.", 400)
+        password_md5 = hashlib.md5(password.encode("utf-8")).hexdigest() if password else ""
+        req["proc"] = proc
+        req["passwordMd5"] = password_md5
+        if proc == "GetProcessData":
+            req["params"] = sanitize_sma_process_params(payload.get("params"))
+    return req, force
+
+
+def execute_inverter_query(req):
+    host = req["host"]
+    port = req["port"]
+    _clean_host, addrs = resolve_inverter_target(host, port)
+    if req["type"] == "kaco_wms":
+        host_for_url = "[%s]" % host if ":" in host else host
+        base_url = "http://%s:%d" % (host_for_url, port)
+        command = req["command"]
+        args = req.get("args") or []
+        rc, root = kaco_request(base_url, host, port, addrs, command, args)
+        if command == 1:
+            if rc != 1:
+                raise InverterRelayError("KACO_RESPONSE_CODE", "상태 조회 응답코드가 %d 입니다 (기대 1)." % rc, 502)
+            return {"ok": True, "type": "kaco_wms", "command": 1, "status": parse_kaco_status(root)}
+        if command == 100:
+            if rc != 100:
+                raise InverterRelayError("KACO_RESPONSE_CODE", "발전량 조회 응답코드가 %d 입니다 (기대 100)." % rc, 502)
+            return {
+                "ok": True,
+                "type": "kaco_wms",
+                "command": 100,
+                "yield": {
+                    "today_kwh": _xml_int(_xml_node_text(root, "today")) / 10.0,
+                    "total_kwh": _xml_int(_xml_node_text(root, "total")) / 10.0,
+                },
+            }
+        group, year, month, day = args
+        date_text = "%04d-%02d-%02d" % (year, month, day)
+        if command == 27:
+            if rc == -1:
+                return {
+                    "ok": True, "type": "kaco_wms", "command": 27, "group": group,
+                    "date": date_text, "available": False, "points": [],
+                }
+            if rc != 27:
+                raise InverterRelayError("KACO_RESPONSE_CODE", "일 상세 통계 응답코드가 %d 입니다 (기대 27)." % rc, 502)
+            return {
+                "ok": True, "type": "kaco_wms", "command": 27, "group": group,
+                "date": date_text, "available": True, "points": parse_kaco_day_points(root),
+            }
+        if command == 28:
+            if rc == -1:
+                return {
+                    "ok": True, "type": "kaco_wms", "command": 28, "group": group,
+                    "date": date_text, "available": False, "value": None,
+                }
+            if rc != 28:
+                raise InverterRelayError("KACO_RESPONSE_CODE", "일 합계 통계 응답코드가 %d 입니다 (기대 28)." % rc, 502)
+            return {
+                "ok": True, "type": "kaco_wms", "command": 28, "group": group,
+                "date": date_text, "available": True,
+                "value": _xml_int(_xml_node_text(root, "iSumDayStatisticsData")) / 10.0,
+            }
+        if rc == -1:
+            return {
+                "ok": True, "type": "kaco_wms", "command": 29, "group": group,
+                "year": year, "month": month, "available": False, "value": None,
+            }
+        if rc != 29:
+            raise InverterRelayError("KACO_RESPONSE_CODE", "월 합계 통계 응답코드가 %d 입니다 (기대 29)." % rc, 502)
+        return {
+            "ok": True, "type": "kaco_wms", "command": 29, "group": group,
+            "year": year, "month": month, "available": True,
+            "value": _xml_int(_xml_node_text(root, "iSumMonthStatisticsData")) / 10.0,
+        }
+
+    proc = req["proc"]
+    password_md5 = req.get("passwordMd5", "")
+    if proc == "GetProcessData":
+        result = sma_process_data(host, port, addrs, password_md5, req.get("params") or {"devices": []})
+    else:
+        result = sma_call(host, port, addrs, proc, password_md5, None)
+    return {"ok": True, "type": "sma_webbox", "proc": proc, "result": result}
+
+
+_INVERTER_CACHE = OrderedDict()  # cache_key -> (monotonic_time, response dict)
+_INVERTER_CACHE_LOCK = threading.Lock()
+
+
+def reset_inverter_cache():
+    with _INVERTER_CACHE_LOCK:
+        _INVERTER_CACHE.clear()
+
+
+def inverter_cache_key(req):
+    canonical = json.dumps(req, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _inverter_cache_get(key, now):
+    with _INVERTER_CACHE_LOCK:
+        entry = _INVERTER_CACHE.get(key)
+        if entry is None:
+            return None
+        stamp, payload = entry
+        age = now - stamp
+        if age > INVERTER_CACHE_TTL_SEC:
+            _INVERTER_CACHE.pop(key, None)
+            return None
+        _INVERTER_CACHE.move_to_end(key)
+        out = dict(payload)
+        out["cached"] = True
+        out["cacheAgeSeconds"] = round(age, 1)
+        return out
+
+
+def _inverter_cache_put(key, payload, now):
+    with _INVERTER_CACHE_LOCK:
+        _INVERTER_CACHE[key] = (now, dict(payload))
+        _INVERTER_CACHE.move_to_end(key)
+        while len(_INVERTER_CACHE) > INVERTER_CACHE_MAX_ENTRIES:
+            _INVERTER_CACHE.popitem(last=False)
+
+
+def inverter_query(payload):
+    req, force = build_inverter_request(payload)
+    cache_key = inverter_cache_key(req)
+    now = time.monotonic()
+    if not force:
+        cached = _inverter_cache_get(cache_key, now)
+        if cached is not None:
+            return cached
+    result = execute_inverter_query(req)
+    stamp = now_kst().strftime("%Y-%m-%d %H:%M:%S")
+    result["cached"] = False
+    result["fetchedAt"] = stamp
+    _inverter_cache_put(cache_key, result, time.monotonic())
+    return result
+
+
+# --- 발전소 목록 저장 (토큰 ID별 JSON 파일) ----------------------------------
+
+_INVERTER_SITES_LOCK = threading.Lock()
+
+
+def _inverter_token_key(token_id):
+    return str(token_id or "").strip().upper() or "ANON"
+
+
+def _inverter_store_load():
+    path = get_inverter_sites_file()
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {"version": 1, "sites": {}}
+    if not isinstance(data, dict) or not isinstance(data.get("sites"), dict):
+        return {"version": 1, "sites": {}}
+    return data
+
+
+def _inverter_store_save(store):
+    directory = get_inverter_data_dir()
+    os.makedirs(directory, exist_ok=True)
+    path = get_inverter_sites_file()
+    tmp = path + ".tmp.%d.%d" % (os.getpid(), threading.get_ident())
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(store, handle, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def sanitize_inverter_site(raw):
+    if not isinstance(raw, dict):
+        raise InverterRelayError("INVALID_SITE", "발전소 항목이 올바르지 않습니다.", 400)
+    site_id = str(raw.get("id") or "").strip()
+    if not _SITE_ID_RE.match(site_id):
+        site_id = "site-" + secrets.token_hex(4)
+    name = str(raw.get("name") or "").strip()[:60] or "발전소"
+    itype = str(raw.get("type") or "").strip().lower()
+    if itype not in INVERTER_TYPES:
+        raise InverterRelayError(
+            "INVALID_SITE",
+            "발전소 '%s'의 종류(type)는 kaco_wms 또는 sma_webbox 중 하나여야 합니다." % name,
+            400,
+        )
+    default_port = 81 if itype == "kaco_wms" else 80
+    host_raw = str(raw.get("host") or "").strip()
+    if not host_raw:
+        raise InverterRelayError("INVALID_SITE", "발전소 '%s'의 호스트(DDNS 또는 공인 IP)를 입력해 주세요." % name, 400)
+    host = clean_inverter_host(host_raw)
+    port = clean_inverter_port(raw.get("port"), default_port)
+    password = ""
+    if itype == "sma_webbox":
+        password = str(raw.get("password") or "").strip()
+        if len(password) > 128:
+            raise InverterRelayError("INVALID_SITE", "발전소 '%s'의 WebBox 비밀번호가 너무 깁니다." % name, 400)
+    return {"id": site_id, "name": name, "type": itype, "host": host, "port": port, "password": password}
+
+
+def inverter_sites_list(token_id):
+    key = _inverter_token_key(token_id)
+    with _INVERTER_SITES_LOCK:
+        store = _inverter_store_load()
+        sites = store.get("sites", {}).get(key, [])
+    if not isinstance(sites, list):
+        return []
+    out = []
+    for item in sites:
+        if isinstance(item, dict):
+            out.append({name: item.get(name) for name in _SITE_READONLY_KEYS if name in item})
+    return out
+
+
+def inverter_sites_save(token_id, raw_sites):
+    if not isinstance(raw_sites, list):
+        raise InverterRelayError("INVALID_REQUEST", "sites는 배열이어야 합니다.", 400)
+    if len(raw_sites) > INVERTER_MAX_SITES:
+        raise InverterRelayError("TOO_MANY_SITES", "발전소는 최대 %d개까지 등록할 수 있습니다." % INVERTER_MAX_SITES, 400)
+    cleaned = []
+    seen_ids = set()
+    for raw in raw_sites:
+        site = sanitize_inverter_site(raw)
+        if site["id"] in seen_ids:
+            site["id"] = "site-" + secrets.token_hex(4)
+        seen_ids.add(site["id"])
+        cleaned.append(site)
+    key = _inverter_token_key(token_id)
+    with _INVERTER_SITES_LOCK:
+        store = _inverter_store_load()
+        store.setdefault("sites", {})[key] = cleaned
+        store["version"] = 1
+        store["updatedAt"] = now_kst().strftime("%Y-%m-%d %H:%M:%S")
+        _inverter_store_save(store)
+    return cleaned
+
+
+# ---------------------------------------------------------------------------
 # HTTP 핸들러
 # ---------------------------------------------------------------------------
 
@@ -1353,12 +2172,13 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
             pathname = urlsplit(self.path or "/").path
         except ValueError:
             pathname = ""
-        if pathname in (ADMIN_ISSUE_PATH, ADMIN_STATS_PATH):
-            # 관리자 POST(/admin/issue, /admin/stats)만 예외적으로 허용한다.
+        if pathname in (ADMIN_ISSUE_PATH, ADMIN_STATS_PATH) or pathname in INVERTER_POST_PATHS:
+            # 관리자 POST(/admin/issue, /admin/stats)와 인버터 중계 POST만 예외적으로 허용한다.
+            allow_methods = "POST, OPTIONS" if pathname == INVERTER_QUERY_PATH else "GET, POST, OPTIONS"
             self.send_response(204)
             for name, value in CORS_HEADERS.items():
                 if name == "Access-Control-Allow-Methods":
-                    value = "GET, POST, OPTIONS"
+                    value = allow_methods
                 self.send_header(name, value)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -1389,6 +2209,10 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
         """405 응답의 Allow 헤더 값. 웹 호스팅이 켜져 있으면 정적 파일 경로는 HEAD도 허용한다."""
         if pathname in (ADMIN_ISSUE_PATH, ADMIN_STATS_PATH):
             return "POST, OPTIONS"
+        if pathname == INVERTER_QUERY_PATH:
+            return "POST, OPTIONS"
+        if pathname == INVERTER_SITES_PATH:
+            return "GET, POST, OPTIONS"
         if (
             find_web_dir() is not None
             and pathname != "/health"
@@ -1539,6 +2363,29 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
             status, payload = evaluate_token(token, secret=secret)
             self._record_access(pathname, status, token=token)
             return self._send_json(payload, status)
+
+        # 2-1b) 인버터 발전소 목록 조회 (이용 토큰별)
+        if pathname == INVERTER_SITES_PATH:
+            denied = self._token_denied(parts.query)
+            if denied is not None:
+                return denied
+            token = extract_request_token(self.headers, parts.query)
+            token_id, _expires = inspect_token_for_stats(token)
+            key = _inverter_token_key(token_id)
+            try:
+                sites = inverter_sites_list(key)
+            except Exception:  # noqa: BLE001
+                self._record_access(pathname, 500, token=token)
+                return self._send_json(
+                    {"ok": False, "error": "SITES_LOAD_FAILED", "message": "발전소 목록을 불러오지 못했습니다."},
+                    500,
+                )
+            self._record_access(pathname, 200, token=token)
+            return self._send_json({"ok": True, "tokenId": key, "count": len(sites), "sites": sites}, 200)
+
+        # 2-1c) 인버터 조회는 POST 전용이다.
+        if pathname == INVERTER_QUERY_PATH:
+            return self._method_not_allowed(self._allow_methods(pathname))
 
         # 2-2) 관리자 발급 페이지 (ADMIN_PASSWORD 미설정 시 404)
         if pathname == ADMIN_PAGE_PATH:
@@ -1746,6 +2593,10 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
         except ValueError:
             return self._send_json({"error": "not_found"}, 404)
 
+        # 인버터 중계 POST (/api/inverter/query, /api/inverter/sites)
+        if pathname in INVERTER_POST_PATHS:
+            return self._handle_inverter_post(pathname)
+
         # 관리자 POST(/admin/issue, /admin/stats)만 예외 허용, 그 외 경로 POST는 기존대로 405
         if pathname not in (ADMIN_ISSUE_PATH, ADMIN_STATS_PATH):
             return self._method_not_allowed(self._allow_methods(pathname))
@@ -1897,12 +2748,91 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
             200,
         )
 
-    def _read_request_body(self):
+    def _handle_inverter_post(self, pathname):
+        """POST /api/inverter/query · /api/inverter/sites (이용 토큰 인증)."""
+        ip = client_ip(self.headers, self.client_address)
+        allowed, _remaining = RATE_LIMITER.allow(ip, rate_limit_per_min())
+        if not allowed:
+            self.close_connection = True
+            return self._send_json(
+                {
+                    "ok": False,
+                    "error": "rate_limited",
+                    "message": "요청이 너무 많습니다. 잠시 후 다시 시도해주세요.",
+                },
+                429,
+                {"Retry-After": str(RATE_WINDOW_SEC), "Connection": "close"},
+            )
+
+        try:
+            raw_query = urlsplit(self.path or "").query
+        except ValueError:
+            raw_query = ""
+        token = extract_request_token(self.headers, raw_query)
+        secret = get_token_secret()
+        if secret:
+            status, payload = evaluate_token(token, secret=secret)
+            if status != 200:
+                self.close_connection = True
+                self._record_access(pathname, status, token=token, ip=ip)
+                return self._send_json(payload, status, {"Connection": "close"})
+
+        body_text = self._read_request_body(MAX_INVERTER_BODY_BYTES)
+        if body_text is None:
+            self.close_connection = True
+            return self._send_json(
+                {"ok": False, "error": "BODY_TOO_LARGE", "message": "요청 본문이 너무 큽니다."},
+                413,
+                {"Connection": "close"},
+            )
+
+        data = None
+        if body_text.strip():
+            try:
+                data = json.loads(body_text)
+            except ValueError:
+                data = None
+        if not isinstance(data, dict):
+            self._record_access(pathname, 400, token=token, ip=ip)
+            return self._send_json(
+                {"ok": False, "error": "INVALID_REQUEST", "message": "요청 본문은 JSON 객체여야 합니다."},
+                400,
+            )
+
+        token_id, _expires = inspect_token_for_stats(token)
+        try:
+            if pathname == INVERTER_QUERY_PATH:
+                result = inverter_query(data)
+            else:
+                key = _inverter_token_key(token_id)
+                sites = inverter_sites_save(key, data.get("sites"))
+                result = {"ok": True, "tokenId": key, "count": len(sites), "sites": sites}
+        except InverterRelayError as exc:
+            self._record_access(pathname, exc.status, token=token, ip=ip)
+            return self._send_json({"ok": False, "error": exc.code, "message": exc.message}, exc.status)
+        except Exception as exc:  # noqa: BLE001 - 마지막 안전망
+            safe_log(
+                "inverter relay error: %s" % _error_text(exc),
+                get_key(),
+                get_kepco_key(),
+                get_token_secret(),
+                get_admin_password(),
+            )
+            self._record_access(pathname, 500, token=token, ip=ip)
+            return self._send_json(
+                {"ok": False, "error": "INVERTER_RELAY_ERROR", "message": "인버터 중계 처리 중 오류가 발생했습니다."},
+                500,
+            )
+
+        self._record_access(pathname, 200, token=token, ip=ip)
+        return self._send_json(result, 200)
+
+    def _read_request_body(self, max_bytes=MAX_ADMIN_BODY_BYTES):
         try:
             length = int(self.headers.get("Content-Length", "0") or "0")
         except ValueError:
             length = 0
-        if length < 0 or length > MAX_ADMIN_BODY_BYTES:
+        if length < 0 or length > max_bytes:
             return None
         if length == 0:
             return ""
