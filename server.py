@@ -27,6 +27,8 @@ VWorld 프록시 서버 (클라우드타입 Cloudtype 배포용)
                        코드·로그·응답에 원문이 남지 않는다.
   REVOKED_TOKENS       (선택) 쉼표 구분 목록. 토큰 전체 또는 토큰 ID(6자)를 적으면 만료 전이라도
                        즉시 차단(403 TOKEN_REVOKED)한다.
+  INVERTER_DATA_DIR    (선택) 신청 발전소 목록(inverter_sites.json)과 시공사 계정(accounts.json)을
+                       저장할 폴더. 비우면 server.py 옆 ./data 폴더를 쓴다.
   WEB_DIR              (선택) Flutter 웹 빌드 결과 폴더(정적 웹 앱 호스팅). index.html이 있는
                        폴더여야 한다. 비우면 server.py 위치와 현재 작업 디렉토리 기준으로
                        ./web, ./build/web 중 index.html이 있는 폴더를 자동으로 고른다.
@@ -39,6 +41,17 @@ VWorld 프록시 서버 (클라우드타입 Cloudtype 배포용)
     SIG       HMAC-SHA256(TOKEN_SECRET, "{YYYYMMDD}:{ID}") 앞 12자리 대문자 hex
   전달: X-App-Token 헤더, Authorization: Bearer <token>, 쿼리 token=<token> 모두 허용.
 
+시공사 계정 (2단계)
+  - 계정은 data/accounts.json 에 보관한다(비밀번호는 pbkdf2_hmac('sha256') 해시+랜덤 salt, 평문 저장 없음).
+  - POST /api/auth/login 성공 시 TOKEN_SECRET 으로 서명한 세션 토큰 acct_<b64payload>.<sig>(기본 30일)을 준다.
+  - 일반 이용 토큰 자리에 acct_ 세션 토큰을 보내면, 서버가 계정 서명·만료·활성 여부와 계정에 연결된
+    이용 토큰의 유효성(서명·만료·폐기)을 확인한다. 연결 토큰이 없거나 만료됐으면 403
+    ACCOUNT_TOKEN_REQUIRED / ACCOUNT_TOKEN_EXPIRED / ACCOUNT_TOKEN_INVALID 로 거절한다.
+    (이때 /api/auth/me 와 /api/auth/redeem-token 은 세션만 유효하면 계속 사용할 수 있다.)
+  - 계정 세션으로 /api/inverter/sites 를 쓰면 발전소 목록을 account:<username> 키에 저장하므로,
+    토큰이 만료됐다가 새 토큰으로 충전해도 기존 발전소 목록이 유지된다.
+  - 일반 이용 토큰만 쓰는 기존 방식(무료체험 등)은 100% 그대로 동작한다.
+
 허용 경로 (앱이 쓰는 것만)
   GET /                                                     웹 앱 index.html (웹 폴더가 없으면 동작 확인 JSON)
   GET /health                                               동작 확인
@@ -47,6 +60,13 @@ VWorld 프록시 서버 (클라우드타입 Cloudtype 배포용)
   GET /admin                                                이용 토큰 발급·접속 현황 페이지(한국어 HTML)
   POST /admin/issue                                         이용 토큰 발급(JSON/form, 관리자 비밀번호 필요)
   POST /admin/stats                                         접속 현황 조회(JSON, 관리자 비밀번호 필요)
+  POST /admin/accounts/list                                 시공사 계정 목록(관리자 비밀번호 필요)
+  POST /admin/accounts/create                               시공사 계정 생성(관리자 비밀번호 필요)
+  POST /admin/accounts/update                               시공사 계정 수정·토큰 연결·비번·활성(관리자 비밀번호 필요)
+  POST /admin/accounts/delete                               시공사 계정 삭제(관리자 비밀번호 필요)
+  POST /api/auth/login                                      시공사 계정 로그인(계정 세션 토큰 발급)
+  GET  /api/auth/me                                         로그인한 시공사 계정·연결 토큰 상태
+  POST /api/auth/redeem-token                               로그인한 계정에 이용 토큰 등록/충전
   GET /req/address                                          주소→좌표 (지오코딩)
   GET /req/data                                             2D 데이터 GetFeature (지적도·용도지역)
   GET /ned/data/ladfrlList                                  토지임야목록 (토지대장 면적)
@@ -65,6 +85,7 @@ VWorld 프록시 서버 (클라우드타입 Cloudtype 배포용)
 웹 폴더가 있으면 GET·HEAD로 정적 웹 앱 파일을 서빙한다(웹 폴더 바깥은 경로 탈출 차단).
 """
 
+import base64
 import hashlib
 import hmac
 import ipaddress
@@ -116,6 +137,51 @@ TOKEN_CHECK_PATH = "/token/check"
 ADMIN_PAGE_PATH = "/admin"
 ADMIN_ISSUE_PATH = "/admin/issue"
 ADMIN_STATS_PATH = "/admin/stats"
+ADMIN_ACCOUNTS_LIST_PATH = "/admin/accounts/list"
+ADMIN_ACCOUNTS_CREATE_PATH = "/admin/accounts/create"
+ADMIN_ACCOUNTS_UPDATE_PATH = "/admin/accounts/update"
+ADMIN_ACCOUNTS_DELETE_PATH = "/admin/accounts/delete"
+ADMIN_ACCOUNTS_PATHS = frozenset({
+    ADMIN_ACCOUNTS_LIST_PATH,
+    ADMIN_ACCOUNTS_CREATE_PATH,
+    ADMIN_ACCOUNTS_UPDATE_PATH,
+    ADMIN_ACCOUNTS_DELETE_PATH,
+})
+ADMIN_POST_PATHS = frozenset({ADMIN_ISSUE_PATH, ADMIN_STATS_PATH}) | ADMIN_ACCOUNTS_PATHS
+
+# 시공사 계정 로그인 / 이용 토큰 충전 (2단계)
+AUTH_LOGIN_PATH = "/api/auth/login"
+AUTH_ME_PATH = "/api/auth/me"
+AUTH_REDEEM_PATH = "/api/auth/redeem-token"
+AUTH_POST_PATHS = frozenset({AUTH_LOGIN_PATH, AUTH_REDEEM_PATH})
+ACCOUNT_SESSION_PREFIX = "acct_"
+ACCOUNT_SESSION_SIG_LENGTH = 32
+ACCOUNT_SESSION_DAYS = 30
+ACCOUNT_SESSION_RE = re.compile(r"^acct_[A-Za-z0-9_-]+\.[0-9A-Fa-f]{32}$")
+_ACCOUNT_SESSION_TEXT_RE = re.compile(r"acct_[A-Za-z0-9_-]+\.[0-9A-Fa-f]{32}")
+ACCOUNT_USERNAME_RE = re.compile(r"^[a-z0-9_.-]{3,32}$")
+ACCOUNT_PBKDF2_ITERATIONS = 100000
+ACCOUNT_PASSWORD_SALT_BYTES = 16
+ACCOUNT_PASSWORD_HASH_PREFIX = "pbkdf2_sha256"
+ACCOUNT_MIN_PASSWORD_LENGTH = 4
+ACCOUNT_MAX_PASSWORD_LENGTH = 128
+ACCOUNT_MAX_DISPLAY_NAME_LENGTH = 60
+ACCOUNT_ERROR_MESSAGES = {
+    "ACCOUNT_SESSION_REQUIRED": "시공사 계정 로그인이 필요합니다. 시공사 로그인으로 다시 로그인해주세요.",
+    "ACCOUNT_SESSION_INVALID": "로그인 정보가 올바르지 않습니다. 다시 로그인해주세요.",
+    "ACCOUNT_SESSION_EXPIRED": "로그인 기간이 만료되었습니다. 다시 로그인해주세요.",
+    "ACCOUNT_INACTIVE": "비활성화된 계정입니다. 관리자에게 문의해주세요.",
+    "ACCOUNT_INVALID_CREDENTIALS": "아이디 또는 비밀번호가 올바르지 않습니다.",
+    "ACCOUNT_TOKEN_REQUIRED": "계정에 연결된 이용 토큰이 없습니다. 이용 토큰을 등록해주세요.",
+    "ACCOUNT_TOKEN_EXPIRED": "계정에 연결된 이용 토큰이 만료되었습니다. 새 이용 토큰을 충전해주세요.",
+    "ACCOUNT_TOKEN_INVALID": "계정에 연결된 이용 토큰이 유효하지 않습니다. 새 이용 토큰을 충전해주세요.",
+}
+ACCOUNT_TOKEN_STATUS_LABELS = {
+    "valid": "유효",
+    "missing": "토큰 없음",
+    "expired": "만료됨",
+    "invalid": "유효하지 않음",
+}
 KST = timezone(timedelta(hours=9))
 TOKEN_PREFIX = "AIN"
 TOKEN_ID_LENGTH = 6
@@ -378,6 +444,7 @@ def mask_key(text, *keys):
     out = _API_KEY_QUERY_RE.sub(r"\1***", out)
     out = _TOKEN_QUERY_RE.sub(r"\1***", out)
     out = _AIN_TOKEN_RE.sub("AIN-***", out)
+    out = _ACCOUNT_SESSION_TEXT_RE.sub("acct_***", out)
     return out
 
 
@@ -626,6 +693,490 @@ def extract_request_token(headers, raw_query):
 
 
 # ---------------------------------------------------------------------------
+# 시공사 계정 (2단계) — data/accounts.json + 서명 세션 토큰 acct_<b64>.<sig>
+#
+#  · 계정 로그인 성공 시 TOKEN_SECRET 으로 서명한 세션 토큰(기본 30일)을 발급한다.
+#  · 일반 이용 토큰 자리에 acct_ 세션 토큰이 오면 계정 서명·만료·활성 여부를 확인한 뒤
+#    계정에 연결된 이용 토큰(token)의 유효(서명·만료·미폐기) 여부까지 확인한다.
+#  · /api/auth/me, /api/auth/redeem-token 은 세션만 유효하면 연결 토큰이 없거나
+#    만료됐어도 사용할 수 있다(새 토큰 충전 경로).
+# ---------------------------------------------------------------------------
+
+def account_error_payload(code):
+    return {
+        "ok": False,
+        "error": code,
+        "message": ACCOUNT_ERROR_MESSAGES.get(code, code),
+    }
+
+
+class AccountError(Exception):
+    """시공사 계정 API에서 클라이언트에 돌려 줄 오류."""
+
+    def __init__(self, code, message, status=400):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = status
+
+
+def normalize_account_username(value):
+    return str(value or "").strip().lower()
+
+
+def is_valid_account_username(username):
+    return bool(ACCOUNT_USERNAME_RE.match(str(username or "")))
+
+
+def hash_account_password(password, salt=None, iterations=None):
+    """표준 라이브러리 pbkdf2_hmac('sha256') + 랜덤 salt. 결과: pbkdf2_sha256$<iter>$<salt hex>$<hash hex>"""
+    rounds = ACCOUNT_PBKDF2_ITERATIONS if iterations is None else int(iterations)
+    raw_salt = secrets.token_bytes(ACCOUNT_PASSWORD_SALT_BYTES) if salt is None else bytes(salt)
+    digest = hashlib.pbkdf2_hmac("sha256", str(password or "").encode("utf-8"), raw_salt, rounds)
+    return "%s$%d$%s$%s" % (ACCOUNT_PASSWORD_HASH_PREFIX, rounds, raw_salt.hex(), digest.hex())
+
+
+def verify_account_password(password, stored):
+    text = str(stored or "")
+    parts = text.split("$")
+    if len(parts) != 4 or parts[0] != ACCOUNT_PASSWORD_HASH_PREFIX:
+        return False
+    try:
+        rounds = int(parts[1])
+        salt = bytes.fromhex(parts[2])
+        expected = bytes.fromhex(parts[3])
+    except ValueError:
+        return False
+    if rounds < 1 or rounds > 10000000 or not expected:
+        return False
+    digest = hashlib.pbkdf2_hmac("sha256", str(password or "").encode("utf-8"), salt, rounds)
+    return hmac.compare_digest(digest, expected)
+
+
+def get_accounts_file():
+    return os.path.join(get_inverter_data_dir(), "accounts.json")
+
+
+_ACCOUNTS_LOCK = threading.Lock()
+
+
+def _accounts_store_load():
+    try:
+        with open(get_accounts_file(), "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {"version": 1, "accounts": {}}
+    if not isinstance(data, dict) or not isinstance(data.get("accounts"), dict):
+        return {"version": 1, "accounts": {}}
+    return data
+
+
+def _accounts_store_save(store):
+    directory = get_inverter_data_dir()
+    os.makedirs(directory, exist_ok=True)
+    path = get_accounts_file()
+    tmp = path + ".tmp.%d.%d" % (os.getpid(), threading.get_ident())
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(store, handle, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def get_account(username):
+    """계정 레코드 사본. 없으면 None."""
+    key = normalize_account_username(username)
+    if not key:
+        return None
+    with _ACCOUNTS_LOCK:
+        store = _accounts_store_load()
+        account = store.get("accounts", {}).get(key)
+    return dict(account) if isinstance(account, dict) else None
+
+
+def _account_now_text(now=None):
+    return _as_kst(now).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def account_token_state(account, secret=None, revoked=None, now=None):
+    """계정에 연결된 이용 토큰 상태를 {tokenStatus, tokenId, expiresAt, daysLeft, label} 로 돌려준다."""
+    raw = str((account or {}).get("token") or "").strip()
+    if not raw:
+        return {
+            "tokenStatus": "missing",
+            "tokenId": None,
+            "expiresAt": None,
+            "daysLeft": None,
+            "label": ACCOUNT_TOKEN_STATUS_LABELS["missing"],
+        }
+    parsed = parse_token(raw)
+    token_id = parsed[1] if parsed else None
+    expires_iso = format_date_iso(parsed[0]) if parsed else None
+    days_left = (parsed[0] - today_kst(now)).days if parsed else None
+    status, payload = evaluate_token(raw, secret=secret, revoked=revoked, now=now)
+    if status == 200:
+        if payload.get("expiresAt"):
+            expires_iso = str(payload.get("expiresAt"))
+        if payload.get("daysLeft") is not None:
+            days_left = payload.get("daysLeft")
+        state = "valid"
+    elif payload.get("error") == "TOKEN_EXPIRED":
+        state = "expired"
+    else:
+        state = "invalid"
+    return {
+        "tokenStatus": state,
+        "tokenId": token_id,
+        "expiresAt": expires_iso,
+        "daysLeft": days_left,
+        "label": ACCOUNT_TOKEN_STATUS_LABELS[state],
+    }
+
+
+def account_public_info(account, secret=None, revoked=None, now=None):
+    """비밀번호 해시·토큰 원문을 뺀 공개 계정 정보(로그인·/api/auth/me·관리자 목록 공용)."""
+    account = account or {}
+    info = {
+        "username": normalize_account_username(account.get("username")),
+        "displayName": str(account.get("displayName") or ""),
+        "active": bool(account.get("active", True)),
+        "createdAt": account.get("createdAt"),
+        "updatedAt": account.get("updatedAt"),
+        "lastLoginAt": account.get("lastLoginAt"),
+    }
+    info.update(account_token_state(account, secret=secret, revoked=revoked, now=now))
+    return info
+
+
+def _account_b64encode(raw_bytes):
+    return base64.urlsafe_b64encode(raw_bytes).decode("ascii").rstrip("=")
+
+
+def _account_b64decode(text):
+    padding = "=" * (-len(text) % 4)
+    return base64.urlsafe_b64decode((text + padding).encode("ascii"))
+
+
+def account_session_signature(secret, payload_b64):
+    message = (ACCOUNT_SESSION_PREFIX + payload_b64).encode("ascii")
+    return hmac.new(str(secret).encode("utf-8"), message, hashlib.sha256).hexdigest()[:ACCOUNT_SESSION_SIG_LENGTH].upper()
+
+
+def is_account_session_token(token):
+    return str(token or "").strip().startswith(ACCOUNT_SESSION_PREFIX)
+
+
+def issue_account_session(username, secret, days=ACCOUNT_SESSION_DAYS, now=None):
+    """acct_<b64payload>.<sig> 세션 토큰과 만료 시각 문자열을 돌려준다."""
+    moment = _as_kst(now)
+    expires_moment = moment + timedelta(days=int(days))
+    payload = {
+        "sub": normalize_account_username(username),
+        "iat": int(moment.timestamp()),
+        "exp": int(expires_moment.timestamp()),
+    }
+    payload_b64 = _account_b64encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    sig = account_session_signature(secret, payload_b64)
+    token = "%s%s.%s" % (ACCOUNT_SESSION_PREFIX, payload_b64, sig)
+    return token, expires_moment.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def parse_account_session(token, secret, now=None):
+    """(payload, error_code). 서명·만료가 맞으면 error_code None."""
+    text = str(token or "").strip()
+    if not text.startswith(ACCOUNT_SESSION_PREFIX):
+        return None, "ACCOUNT_SESSION_INVALID"
+    body_part = text[len(ACCOUNT_SESSION_PREFIX):]
+    if "." not in body_part:
+        return None, "ACCOUNT_SESSION_INVALID"
+    payload_b64, sig = body_part.rsplit(".", 1)
+    if not payload_b64 or len(sig) != ACCOUNT_SESSION_SIG_LENGTH:
+        return None, "ACCOUNT_SESSION_INVALID"
+    expected = account_session_signature(secret, payload_b64)
+    if not hmac.compare_digest(sig.upper(), expected):
+        return None, "ACCOUNT_SESSION_INVALID"
+    try:
+        payload = json.loads(_account_b64decode(payload_b64).decode("utf-8"))
+    except (ValueError, TypeError, UnicodeError):
+        return None, "ACCOUNT_SESSION_INVALID"
+    if not isinstance(payload, dict) or not isinstance(payload.get("sub"), str):
+        return None, "ACCOUNT_SESSION_INVALID"
+    exp = payload.get("exp")
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+        return None, "ACCOUNT_SESSION_INVALID"
+    if _as_kst(now).timestamp() >= float(exp):
+        return None, "ACCOUNT_SESSION_EXPIRED"
+    return payload, None
+
+
+def verify_account_session(token, secret=None, now=None):
+    """계정 세션만 확인한다(연결 토큰은 보지 않는다). (status, payload_or_info, account)"""
+    secret = get_token_secret() if secret is None else secret
+    if not secret:
+        return 503, {
+            "ok": False,
+            "error": "TOKEN_SECRET_MISSING",
+            "message": "TOKEN_SECRET 환경변수가 설정되지 않았습니다.",
+        }, None
+    payload, error_code = parse_account_session(token, secret, now=now)
+    if error_code:
+        return 401, account_error_payload(error_code), None
+    username = normalize_account_username(payload.get("sub"))
+    account = get_account(username) if is_valid_account_username(username) else None
+    if account is None:
+        return 401, account_error_payload("ACCOUNT_SESSION_INVALID"), None
+    if not bool(account.get("active", True)):
+        return 403, account_error_payload("ACCOUNT_INACTIVE"), account
+    info = account_public_info(account, secret=secret, now=now)
+    info["ok"] = True
+    info["sessionExpiresAt"] = datetime.fromtimestamp(float(payload["exp"]), KST).strftime("%Y-%m-%d %H:%M:%S")
+    return 200, info, account
+
+
+def authorize_usage_token(token, secret=None, revoked=None, now=None):
+    """보호된 API용 인증: 일반 이용 토큰은 기존 그대로, acct_ 세션은 계정+연결 토큰까지 확인.
+
+    반환값 (status, payload, ctx). status 200 이면 통과이고 ctx 에 account/tokenId/expiresAt 가 있다.
+    """
+    secret = get_token_secret() if secret is None else secret
+    if not secret:
+        return 200, None, {"mode": "open", "account": "", "tokenId": "", "expiresAt": "", "usageToken": ""}
+    text = str(token or "").strip()
+    if is_account_session_token(text):
+        status, payload, account = verify_account_session(text, secret=secret, now=now)
+        account_name = normalize_account_username((account or {}).get("username"))
+        if not account_name and isinstance(payload, dict):
+            account_name = normalize_account_username(payload.get("username"))
+        ctx = {
+            "mode": "account",
+            "account": account_name if is_valid_account_username(account_name) else "",
+            "tokenId": "",
+            "expiresAt": "",
+            "usageToken": "",
+        }
+        if status != 200:
+            return status, payload, ctx
+        linked = str((account or {}).get("token") or "").strip()
+        parsed = parse_token(linked) if linked else None
+        if parsed is not None:
+            ctx["tokenId"] = parsed[1]
+            ctx["expiresAt"] = format_date_iso(parsed[0])
+            ctx["usageToken"] = parsed[3]
+        token_status, token_payload = evaluate_token(linked, secret=secret, revoked=revoked, now=now)
+        if token_status != 200:
+            err = token_payload.get("error", "")
+            if err == "TOKEN_REQUIRED":
+                code = "ACCOUNT_TOKEN_REQUIRED"
+            elif err == "TOKEN_EXPIRED":
+                code = "ACCOUNT_TOKEN_EXPIRED"
+            else:
+                code = "ACCOUNT_TOKEN_INVALID"
+            return 403, account_error_payload(code), ctx
+        ctx["tokenValid"] = True
+        return 200, None, ctx
+    status, payload = evaluate_token(text, secret=secret, revoked=revoked, now=now)
+    if status != 200:
+        return status, payload, None
+    token_id, expires_iso = inspect_token_for_stats(text, secret=secret)
+    return 200, payload, {
+        "mode": "token",
+        "account": "",
+        "tokenId": token_id,
+        "expiresAt": expires_iso,
+        "usageToken": text,
+    }
+
+
+def account_login(username, password, secret):
+    """아이디·비밀번호 검증 → 세션 토큰 발급. 실패 시 AccountError."""
+    key = normalize_account_username(username)
+    account = get_account(key) if is_valid_account_username(key) else None
+    if account is None:
+        # 없는 아이디도 비슷한 시간이 걸리도록 더미 해시를 계산한다.
+        hash_account_password(str(password or ""))
+        raise AccountError("ACCOUNT_INVALID_CREDENTIALS", ACCOUNT_ERROR_MESSAGES["ACCOUNT_INVALID_CREDENTIALS"], 401)
+    if not verify_account_password(str(password or ""), account.get("passwordHash")):
+        raise AccountError("ACCOUNT_INVALID_CREDENTIALS", ACCOUNT_ERROR_MESSAGES["ACCOUNT_INVALID_CREDENTIALS"], 401)
+    if not bool(account.get("active", True)):
+        raise AccountError("ACCOUNT_INACTIVE", ACCOUNT_ERROR_MESSAGES["ACCOUNT_INACTIVE"], 403)
+    now_text = _account_now_text()
+    with _ACCOUNTS_LOCK:
+        store = _accounts_store_load()
+        stored = store.get("accounts", {}).get(key)
+        if not isinstance(stored, dict):
+            raise AccountError("ACCOUNT_INVALID_CREDENTIALS", ACCOUNT_ERROR_MESSAGES["ACCOUNT_INVALID_CREDENTIALS"], 401)
+        stored["lastLoginAt"] = now_text
+        _accounts_store_save(store)
+        account = dict(stored)
+    session_token, session_expires = issue_account_session(key, secret)
+    info = account_public_info(account, secret=secret)
+    info["ok"] = True
+    info["sessionToken"] = session_token
+    info["sessionExpiresAt"] = session_expires
+    return info
+
+
+def _clean_account_token_for_store(raw_token):
+    """관리자가 연결하는 이용 토큰을 검증해 정리된 토큰 문자열을 돌려준다. 유효하지 않으면 AccountError."""
+    text = str(raw_token or "").strip()
+    parsed = parse_token(text)
+    if parsed is None:
+        raise AccountError("INVALID_TOKEN", "이용 토큰 형식이 올바르지 않습니다. (예: AIN-20270119-A1B2C3-9F8E7D6C5B4A)", 400)
+    status, payload = evaluate_token(text)
+    if status != 200:
+        raise AccountError("INVALID_TOKEN", payload.get("message") or "유효하지 않은 이용 토큰입니다.", 400)
+    return parsed[3]
+
+
+def _account_parse_bool(value):
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on", "y", "활성"):
+        return True
+    if text in ("0", "false", "no", "off", "n", "비활성"):
+        return False
+    raise AccountError("INVALID_REQUEST", "active 값은 true 또는 false 여야 합니다.", 400)
+
+
+def _clean_account_password(password):
+    text = str(password or "")
+    if len(text) < ACCOUNT_MIN_PASSWORD_LENGTH or len(text) > ACCOUNT_MAX_PASSWORD_LENGTH:
+        raise AccountError(
+            "INVALID_PASSWORD",
+            "비밀번호는 %d자 이상 %d자 이하여야 합니다." % (ACCOUNT_MIN_PASSWORD_LENGTH, ACCOUNT_MAX_PASSWORD_LENGTH),
+            400,
+        )
+    return text
+
+
+def _account_password_value(data):
+    """계정 비밀번호 입력값. password 를 우선으로 하고 호환 키도 받는다."""
+    if not isinstance(data, dict):
+        return None
+    for key in ("password", "accountPassword", "account_password", "newPassword", "new_password"):
+        value = data.get(key)
+        if value not in (None, ""):
+            return str(value)
+    return None
+
+
+def account_create(data):
+    data = data if isinstance(data, dict) else {}
+    username = normalize_account_username(data.get("username"))
+    if not is_valid_account_username(username):
+        raise AccountError(
+            "INVALID_USERNAME",
+            "아이디는 영문 소문자·숫자·_·-·. 로 된 3~32자여야 합니다.",
+            400,
+        )
+    password = _clean_account_password(_account_password_value(data))
+    display_name = str(data.get("displayName") or "").strip()[:ACCOUNT_MAX_DISPLAY_NAME_LENGTH] or username
+    token_value = data.get("token")
+    token_text = None
+    if token_value is not None and str(token_value).strip():
+        token_text = _clean_account_token_for_store(token_value)
+    now_text = _account_now_text()
+    with _ACCOUNTS_LOCK:
+        store = _accounts_store_load()
+        accounts = store.setdefault("accounts", {})
+        if username in accounts:
+            raise AccountError("ACCOUNT_EXISTS", "이미 등록된 아이디입니다.", 409)
+        account = {
+            "username": username,
+            "displayName": display_name,
+            "passwordHash": hash_account_password(password),
+            "active": True,
+            "token": token_text,
+            "createdAt": now_text,
+            "updatedAt": now_text,
+            "lastLoginAt": None,
+        }
+        accounts[username] = account
+        store["version"] = 1
+        store["updatedAt"] = now_text
+        _accounts_store_save(store)
+    return dict(account)
+
+
+def account_update(data):
+    data = data if isinstance(data, dict) else {}
+    username = normalize_account_username(data.get("username"))
+    if not username:
+        raise AccountError("INVALID_REQUEST", "아이디(username)를 입력해주세요.", 400)
+    changes = {}
+    new_password = _account_password_value(data)
+    if new_password is not None:
+        changes["passwordHash"] = hash_account_password(_clean_account_password(new_password))
+    if "displayName" in data and data.get("displayName") is not None:
+        display_name = str(data.get("displayName")).strip()[:ACCOUNT_MAX_DISPLAY_NAME_LENGTH]
+        if not display_name:
+            raise AccountError("INVALID_REQUEST", "업체명(displayName)은 비울 수 없습니다.", 400)
+        changes["displayName"] = display_name
+    if "active" in data and data.get("active") is not None:
+        changes["active"] = _account_parse_bool(data.get("active"))
+    if "token" in data:
+        token_value = data.get("token")
+        token_text = "" if token_value is None else str(token_value).strip()
+        changes["token"] = _clean_account_token_for_store(token_text) if token_text else None
+    now_text = _account_now_text()
+    with _ACCOUNTS_LOCK:
+        store = _accounts_store_load()
+        accounts = store.setdefault("accounts", {})
+        account = accounts.get(username)
+        if not isinstance(account, dict):
+            raise AccountError("ACCOUNT_NOT_FOUND", "계정을 찾을 수 없습니다: %s" % username, 404)
+        account.update(changes)
+        account["updatedAt"] = now_text
+        store["version"] = 1
+        store["updatedAt"] = now_text
+        _accounts_store_save(store)
+        return dict(account)
+
+
+def account_delete(username):
+    key = normalize_account_username(username)
+    if not key:
+        raise AccountError("INVALID_REQUEST", "아이디(username)를 입력해주세요.", 400)
+    with _ACCOUNTS_LOCK:
+        store = _accounts_store_load()
+        accounts = store.setdefault("accounts", {})
+        if key not in accounts:
+            raise AccountError("ACCOUNT_NOT_FOUND", "계정을 찾을 수 없습니다: %s" % key, 404)
+        del accounts[key]
+        store["version"] = 1
+        store["updatedAt"] = _account_now_text()
+        _accounts_store_save(store)
+    return key
+
+
+def list_accounts_info(secret=None):
+    with _ACCOUNTS_LOCK:
+        store = _accounts_store_load()
+        records = [dict(item) for item in store.get("accounts", {}).values() if isinstance(item, dict)]
+    records.sort(key=lambda item: (str(item.get("createdAt") or ""), str(item.get("username") or "")))
+    return [account_public_info(item, secret=secret) for item in records]
+
+
+def account_set_token(username, token):
+    """계정에 이용 토큰을 저장·연결한다. 갱신된 공개 정보를 돌려준다."""
+    key = normalize_account_username(username)
+    now_text = _account_now_text()
+    with _ACCOUNTS_LOCK:
+        store = _accounts_store_load()
+        account = store.get("accounts", {}).get(key)
+        if not isinstance(account, dict):
+            raise AccountError("ACCOUNT_NOT_FOUND", "계정을 찾을 수 없습니다: %s" % key, 404)
+        account["token"] = token
+        account["updatedAt"] = now_text
+        store["version"] = 1
+        store["updatedAt"] = now_text
+        _accounts_store_save(store)
+        saved = dict(account)
+    info = account_public_info(saved)
+    info["ok"] = True
+    return info
+
+
+# ---------------------------------------------------------------------------
 # 접속 현황 통계 (메모리 전용 — 서버가 재시작되면 초기화)
 #
 #   /admin 페이지의 [접속 현황] 이 POST /admin/stats 로 조회한다(관리자 비밀번호 인증 후).
@@ -740,8 +1291,11 @@ class AccessStats:
             self._kind_today = {}
             self._ips_today = set()
 
-    def record(self, pathname, status, ip="", token_id="", expires_at="", now=None):
-        """요청 1건을 기록한다. pathname 은 쿼리 없는 경로만(주소·토큰 원문을 남기지 않는다)."""
+    def record(self, pathname, status, ip="", token_id="", expires_at="", now=None, account=""):
+        """요청 1건을 기록한다. pathname 은 쿼리 없는 경로만(주소·토큰 원문을 남기지 않는다).
+
+        account 는 acct_ 계정 세션으로 들어온 요청의 시공사 아이디다(일반 토큰 요청은 빈 문자열).
+        """
         kind = classify_request_path(pathname)
         if not kind:
             return
@@ -751,6 +1305,7 @@ class AccessStats:
         epoch = moment.timestamp()
         ip_text = str(ip or "").strip() or "-"
         token_key = str(token_id or "").strip().upper()
+        account_text = str(account or "").strip().lower()
         try:
             status_code = int(status)
         except (TypeError, ValueError):
@@ -781,6 +1336,7 @@ class AccessStats:
                 if entry is None:
                     entry = {
                         "tokenId": token_key,
+                        "account": account_text,
                         "expiresAt": str(expires_at or "-"),
                         "firstSeen": time_text,
                         "lastSeen": time_text,
@@ -797,6 +1353,8 @@ class AccessStats:
                     self._tokens.move_to_end(token_key)
                     if expires_at:
                         entry["expiresAt"] = str(expires_at)
+                if account_text:
+                    entry["account"] = account_text
                 entry["requests"] += 1
                 entry["lastSeen"] = time_text
                 entry["_lastSeenTs"] = epoch
@@ -811,6 +1369,7 @@ class AccessStats:
                     {
                         "time": time_text,
                         "tokenId": token_key or "-",
+                        "account": account_text,
                         "kind": REQUEST_KIND_LABELS.get(kind, kind),
                         "path": str(pathname),
                         "status": status_code,
@@ -841,6 +1400,7 @@ class AccessStats:
                 tokens.append(
                     {
                         "tokenId": entry["tokenId"],
+                        "account": entry.get("account", ""),
                         "expiresAt": entry["expiresAt"],
                         "firstSeen": entry["firstSeen"],
                         "lastSeen": entry["lastSeen"],
@@ -1086,7 +1646,36 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
     <div class="note" id="statsNote">· 기록은 서버 메모리에만 보관되므로 서버가 재시작되면(무료 플랜은 하루 1회 자동 정지 후 재시작 포함) 모두 초기화됩니다.<br>· 지도 타일 요청은 최근 활동 표에는 남기지 않고 횟수만 집계합니다.<br>· 접속 현황은 관리자 비밀번호를 확인한 경우에만 표시됩니다.</div>
   </div>
 
-  <div class="note">· 토큰은 발급일 기준 지정한 일수 뒤 날짜의 23:59:59(한국시간)까지 유효합니다.<br>· 서버에 TOKEN_SECRET 이 설정된 경우에만 데이터 요청에 토큰이 필요합니다.<br>· 토큰을 잃어버리면 같은 기간으로 새로 발급받고, 기존 토큰은 서버의 REVOKED_TOKENS 로 차단할 수 있습니다.</div>
+  <div class="stats-head">
+    <h2>🏢 시공사 계정 관리</h2>
+    <button class="primary" id="accountsReload">계정 새로고침</button>
+  </div>
+  <div class="note" style="margin-top:4px;">위 <b>관리자 비밀번호</b>를 입력한 상태에서 누르면 계정 목록을 불러옵니다. 시공사는 앱의 <b>이용 토큰 설정 → 시공사 로그인</b>에서 이 아이디·비밀번호로 로그인하고, 만료·변경된 이용 토큰을 직접 충전합니다.</div>
+  <div id="accountsMessage" class="message"></div>
+  <div class="panel">
+    <h3>새 시공사 계정 만들기</h3>
+    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(170px, 1fr)); gap:10px; margin-top:10px;">
+      <div><label for="accNewUsername">아이디</label><input id="accNewUsername" placeholder="영문 소문자·숫자·_·-·. 3~32자" autocomplete="off"></div>
+      <div><label for="accNewPassword">비밀번호</label><input id="accNewPassword" type="password" placeholder="4자 이상" autocomplete="new-password"></div>
+      <div><label for="accNewDisplayName">업체명(표시명)</label><input id="accNewDisplayName" placeholder="예: 아인에너지" autocomplete="off"></div>
+      <div><label for="accNewToken">연결 토큰 (선택)</label><input id="accNewToken" placeholder="비우면 나중에 연결·충전" autocomplete="off"></div>
+    </div>
+    <div class="btn-row" style="margin-top:12px;">
+      <button class="primary" id="accCreateButton">계정 생성</button>
+    </div>
+  </div>
+  <div class="panel">
+    <h3>시공사 계정 목록 <span class="hint">(토큰 원문·비밀번호는 표시하지 않음)</span></h3>
+    <div class="table-wrap">
+      <table id="accountTable">
+        <thead><tr><th>업체명</th><th>아이디</th><th>연결 토큰 상태</th><th>토큰 ID</th><th>토큰 만료일</th><th>활성</th><th>마지막 로그인</th><th>관리</th></tr></thead>
+        <tbody id="accountBody"></tbody>
+      </table>
+    </div>
+    <div id="accountEmpty" class="empty" style="display:none;">아직 등록된 시공사 계정이 없습니다.</div>
+  </div>
+
+  <div class="note">· 토큰은 발급일 기준 지정한 일수 뒤 날짜의 23:59:59(한국시간)까지 유효합니다.<br>· 서버에 TOKEN_SECRET 이 설정된 경우에만 데이터 요청에 토큰이 필요합니다.<br>· 토큰을 잃어버리면 같은 기간으로 새로 발급받고, 기존 토큰은 서버의 REVOKED_TOKENS 로 차단할 수 있습니다.<br>· 계정에 연결된 이용 토큰이 만료돼도 시공사는 <b>시공사 로그인</b> 후 새 이용 토큰을 충전해 계속 쓸 수 있고, 발전소 목록은 계정에 보관됩니다.</div>
 </div>
 <script>
 (function () {
@@ -1228,7 +1817,7 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
     var tokens = data.tokens || [];
     tokens.forEach(function (item) {
       var row = document.createElement('tr');
-      addCell(row, item.tokenId, 'mono');
+      addCell(row, item.account ? (item.tokenId + ' · ' + item.account) : item.tokenId, 'mono');
       addCell(row, item.expiresAt, 'mono');
       addCell(row, item.firstSeen, 'mono');
       addCell(row, item.lastSeen, 'mono');
@@ -1246,7 +1835,7 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
     recent.forEach(function (item) {
       var row = document.createElement('tr');
       addCell(row, item.time, 'mono');
-      addCell(row, item.tokenId, 'mono');
+      addCell(row, item.account ? (item.tokenId + ' · ' + item.account) : item.tokenId, 'mono');
       addCell(row, item.kind);
       addCell(row, item.path, 'mono');
       var statusCell = addCell(row, '');
@@ -1296,6 +1885,177 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
     }
   }
   statsButton.addEventListener('click', loadStats);
+
+  // ----- 시공사 계정 관리 -----
+  var accountsMessageEl = document.getElementById('accountsMessage');
+  var accountBody = document.getElementById('accountBody');
+  var accountTable = document.getElementById('accountTable');
+  var accountEmpty = document.getElementById('accountEmpty');
+  var accountsReload = document.getElementById('accountsReload');
+  var accNewUsername = document.getElementById('accNewUsername');
+  var accNewPassword = document.getElementById('accNewPassword');
+  var accNewDisplayName = document.getElementById('accNewDisplayName');
+  var accNewToken = document.getElementById('accNewToken');
+  var accCreateButton = document.getElementById('accCreateButton');
+  function setAccountsMessage(text, kind) {
+    accountsMessageEl.textContent = text || '';
+    accountsMessageEl.className = 'message' + (kind ? ' ' + kind : '');
+  }
+  async function adminAccountsPost(path, payload) {
+    var password = passwordEl.value;
+    if (!password) { setAccountsMessage('관리자 비밀번호를 입력하세요.', 'error'); passwordEl.focus(); throw new Error('no-password'); }
+    payload.adminPassword = password;
+    var response = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    var data = {};
+    try { data = await response.json(); } catch (e) { data = {}; }
+    if (!response.ok || !data.ok) {
+      throw new Error(data.message || ('요청 실패 (' + response.status + ')'));
+    }
+    return data;
+  }
+  function tokenStatusBadge(status, label) {
+    var badge = document.createElement('span');
+    var cls = 'ok';
+    if (status === 'missing') { cls = 'warn'; }
+    else if (status === 'expired' || status === 'invalid') { cls = 'bad'; }
+    badge.className = 'badge ' + cls;
+    badge.textContent = label || status || '-';
+    return badge;
+  }
+  function renderAccounts(accounts) {
+    clearChildren(accountBody);
+    (accounts || []).forEach(function (item) {
+      var row = document.createElement('tr');
+      addCell(row, item.displayName || '-');
+      addCell(row, item.username || '-', 'mono');
+      var tokenCell = addCell(row, '');
+      tokenCell.appendChild(tokenStatusBadge(item.tokenStatus, item.label));
+      addCell(row, item.tokenId || '-', 'mono');
+      addCell(row, item.expiresAt || '-', 'mono');
+      var activeCell = addCell(row, '');
+      var activeBadge = document.createElement('span');
+      activeBadge.className = 'badge ' + (item.active ? 'ok' : 'bad');
+      activeBadge.textContent = item.active ? '활성' : '비활성';
+      activeCell.appendChild(activeBadge);
+      addCell(row, item.lastLoginAt || '-', 'mono');
+      var actionCell = addCell(row, '');
+      var actions = document.createElement('div');
+      actions.className = 'btn-row';
+      var tokenBtn = document.createElement('button');
+      tokenBtn.textContent = item.tokenStatus === 'missing' ? '토큰 연결' : '토큰 변경';
+      tokenBtn.addEventListener('click', function () { changeAccountToken(item); });
+      actions.appendChild(tokenBtn);
+      var pwBtn = document.createElement('button');
+      pwBtn.textContent = '비번 변경';
+      pwBtn.addEventListener('click', function () { changeAccountPassword(item); });
+      actions.appendChild(pwBtn);
+      var activeBtn = document.createElement('button');
+      activeBtn.textContent = item.active ? '비활성화' : '활성화';
+      activeBtn.addEventListener('click', function () { toggleAccountActive(item); });
+      actions.appendChild(activeBtn);
+      var deleteBtn = document.createElement('button');
+      deleteBtn.textContent = '삭제';
+      deleteBtn.addEventListener('click', function () { deleteAccount(item); });
+      actions.appendChild(deleteBtn);
+      actionCell.appendChild(actions);
+      accountBody.appendChild(row);
+    });
+    accountTable.style.display = (accounts && accounts.length) ? '' : 'none';
+    accountEmpty.style.display = (accounts && accounts.length) ? 'none' : 'block';
+  }
+  async function loadAccounts() {
+    var password = passwordEl.value;
+    if (!password) { setAccountsMessage('관리자 비밀번호를 입력하세요.', 'error'); passwordEl.focus(); return; }
+    accountsReload.disabled = true;
+    setAccountsMessage('계정 목록을 불러오는 중...', '');
+    try {
+      var data = await adminAccountsPost('/admin/accounts/list', {});
+      renderAccounts(data.accounts || []);
+      setAccountsMessage('', '');
+    } catch (e) {
+      accountTable.style.display = 'none';
+      accountEmpty.style.display = 'none';
+      setAccountsMessage(e.message === 'no-password' ? '관리자 비밀번호를 입력하세요.' : ('계정 목록을 불러오지 못했습니다: ' + e.message), 'error');
+    } finally {
+      accountsReload.disabled = false;
+    }
+  }
+  async function createAccount() {
+    var username = (accNewUsername.value || '').trim().toLowerCase();
+    var password = accNewPassword.value || '';
+    if (!username) { setAccountsMessage('아이디를 입력하세요.', 'error'); accNewUsername.focus(); return; }
+    if (!password) { setAccountsMessage('비밀번호를 입력하세요.', 'error'); accNewPassword.focus(); return; }
+    accCreateButton.disabled = true;
+    try {
+      await adminAccountsPost('/admin/accounts/create', {
+        username: username,
+        password: password,
+        displayName: (accNewDisplayName.value || '').trim(),
+        token: (accNewToken.value || '').trim() || null
+      });
+      accNewUsername.value = '';
+      accNewPassword.value = '';
+      accNewDisplayName.value = '';
+      accNewToken.value = '';
+      setAccountsMessage('시공사 계정이 생성되었습니다: ' + username, 'ok');
+      await loadAccounts();
+    } catch (e) {
+      setAccountsMessage(e.message === 'no-password' ? '관리자 비밀번호를 입력하세요.' : ('계정을 만들지 못했습니다: ' + e.message), 'error');
+    } finally {
+      accCreateButton.disabled = false;
+    }
+  }
+  async function changeAccountToken(item) {
+    var value = window.prompt((item.username + ' 계정에 연결할 이용 토큰을 입력하세요.\\n비워 두고 확인을 누르면 토큰 연결을 해제합니다.'), '');
+    if (value === null) { return; }
+    try {
+      await adminAccountsPost('/admin/accounts/update', { username: item.username, token: value.trim() });
+      setAccountsMessage(value.trim() ? ('토큰을 연결했습니다: ' + item.username) : ('토큰 연결을 해제했습니다: ' + item.username), 'ok');
+      await loadAccounts();
+    } catch (e) {
+      setAccountsMessage('토큰을 변경하지 못했습니다: ' + e.message, 'error');
+    }
+  }
+  async function changeAccountPassword(item) {
+    var value = window.prompt((item.username + ' 계정의 새 비밀번호를 입력하세요. (4자 이상)'), '');
+    if (value === null) { return; }
+    if (!value) { setAccountsMessage('새 비밀번호를 입력해주세요.', 'error'); return; }
+    try {
+      await adminAccountsPost('/admin/accounts/update', { username: item.username, password: value });
+      setAccountsMessage('비밀번호를 변경했습니다: ' + item.username, 'ok');
+      await loadAccounts();
+    } catch (e) {
+      setAccountsMessage('비밀번호를 변경하지 못했습니다: ' + e.message, 'error');
+    }
+  }
+  async function toggleAccountActive(item) {
+    try {
+      await adminAccountsPost('/admin/accounts/update', { username: item.username, active: !item.active });
+      setAccountsMessage((item.active ? '비활성화했습니다: ' : '활성화했습니다: ') + item.username, 'ok');
+      await loadAccounts();
+    } catch (e) {
+      setAccountsMessage('활성 상태를 변경하지 못했습니다: ' + e.message, 'error');
+    }
+  }
+  async function deleteAccount(item) {
+    if (!window.confirm((item.username + ' 계정을 삭제할까요? 이 계정의 로그인과 토큰 연결이 사라집니다.'))) { return; }
+    try {
+      await adminAccountsPost('/admin/accounts/delete', { username: item.username });
+      setAccountsMessage('계정을 삭제했습니다: ' + item.username, 'ok');
+      await loadAccounts();
+    } catch (e) {
+      setAccountsMessage('계정을 삭제하지 못했습니다: ' + e.message, 'error');
+    }
+  }
+  accCreateButton.addEventListener('click', createAccount);
+  accountsReload.addEventListener('click', loadAccounts);
+  accNewPassword.addEventListener('keydown', function (event) {
+    if (event.key === 'Enter') { createAccount(); }
+  });
 })();
 </script>
 </body>
@@ -2021,7 +2781,20 @@ _INVERTER_SITES_LOCK = threading.Lock()
 
 
 def _inverter_token_key(token_id):
-    return str(token_id or "").strip().upper() or "ANON"
+    text = str(token_id or "").strip()
+    if text.lower().startswith("account:"):
+        return "account:" + text.split(":", 1)[1].strip().lower()
+    return text.upper() or "ANON"
+
+
+def inverter_owner_key(token, ctx=None):
+    """발전소 목록 저장 키. 계정 세션이면 account:<username>, 일반 토큰이면 기존처럼 token_id."""
+    ctx = ctx or {}
+    account = normalize_account_username(ctx.get("account"))
+    if account:
+        return "account:" + account
+    token_id, _expires = inspect_token_for_stats(token)
+    return _inverter_token_key(token_id)
 
 
 def _inverter_store_load():
@@ -2172,9 +2945,12 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
             pathname = urlsplit(self.path or "/").path
         except ValueError:
             pathname = ""
-        if pathname in (ADMIN_ISSUE_PATH, ADMIN_STATS_PATH) or pathname in INVERTER_POST_PATHS:
-            # 관리자 POST(/admin/issue, /admin/stats)와 인버터 중계 POST만 예외적으로 허용한다.
-            allow_methods = "POST, OPTIONS" if pathname == INVERTER_QUERY_PATH else "GET, POST, OPTIONS"
+        if pathname in ADMIN_POST_PATHS or pathname in INVERTER_POST_PATHS or pathname in AUTH_POST_PATHS:
+            # 관리자 POST, 시공사 계정 인증 POST, 인버터 중계 POST만 예외적으로 허용한다.
+            if pathname == INVERTER_QUERY_PATH or pathname in AUTH_POST_PATHS:
+                allow_methods = "POST, OPTIONS"
+            else:
+                allow_methods = "GET, POST, OPTIONS"
             self.send_response(204)
             for name, value in CORS_HEADERS.items():
                 if name == "Access-Control-Allow-Methods":
@@ -2207,7 +2983,9 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
 
     def _allow_methods(self, pathname):
         """405 응답의 Allow 헤더 값. 웹 호스팅이 켜져 있으면 정적 파일 경로는 HEAD도 허용한다."""
-        if pathname in (ADMIN_ISSUE_PATH, ADMIN_STATS_PATH):
+        if pathname in ADMIN_POST_PATHS:
+            return "POST, OPTIONS"
+        if pathname in AUTH_POST_PATHS:
             return "POST, OPTIONS"
         if pathname == INVERTER_QUERY_PATH:
             return "POST, OPTIONS"
@@ -2352,6 +3130,13 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
 
         # 이용 토큰은 접속 현황의 토큰 ID 기록에도 쓴다(원문은 저장·로그하지 않는다).
         request_token = extract_request_token(self.headers, parts.query)
+        self._auth_ctx = None
+
+        # 2-0) 시공사 계정 세션 (/api/auth/*)
+        if pathname == AUTH_ME_PATH:
+            return self._handle_auth_me(parts.query)
+        if pathname in AUTH_POST_PATHS:
+            return self._method_not_allowed(self._allow_methods(pathname))
 
         # 2-1) 이용 토큰 유효성 확인
         if pathname == TOKEN_CHECK_PATH:
@@ -2364,14 +3149,13 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
             self._record_access(pathname, status, token=token)
             return self._send_json(payload, status)
 
-        # 2-1b) 인버터 발전소 목록 조회 (이용 토큰별)
+        # 2-1b) 인버터 발전소 목록 조회 (이용 토큰별 · 계정 세션은 account:<username>)
         if pathname == INVERTER_SITES_PATH:
             denied = self._token_denied(parts.query)
             if denied is not None:
                 return denied
             token = extract_request_token(self.headers, parts.query)
-            token_id, _expires = inspect_token_for_stats(token)
-            key = _inverter_token_key(token_id)
+            key = inverter_owner_key(token, getattr(self, "_auth_ctx", None))
             try:
                 sites = inverter_sites_list(key)
             except Exception:  # noqa: BLE001
@@ -2556,6 +3340,18 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
         """접속 현황에 요청 1건을 기록한다. 쿼리·토큰 원문·비밀값은 넘기지 않는다."""
         if ip is None:
             ip = client_ip(self.headers, self.client_address)
+        token_text = str(token or "").strip()
+        ctx = getattr(self, "_auth_ctx", None) or {}
+        if is_account_session_token(token_text):
+            ACCESS_STATS.record(
+                pathname,
+                status,
+                ip=ip,
+                token_id=ctx.get("tokenId", ""),
+                expires_at=ctx.get("expiresAt", ""),
+                account=ctx.get("account", ""),
+            )
+            return
         token_id, expires_at = inspect_token_for_stats(token)
         ACCESS_STATS.record(
             pathname,
@@ -2566,15 +3362,18 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
         )
 
     def _token_denied(self, raw_query):
-        """TOKEN_SECRET이 설정된 경우 이용 토큰을 검사한다.
+        """보호된 API용 토큰 검사(일반 이용 토큰 + 시공사 계정 세션).
 
         통과하면 None, 실패하면 오류 응답을 보내고 True를 돌려준다.
+        통과 시 self._auth_ctx 에 account/tokenId/expiresAt 를 기록한다.
         """
         secret = get_token_secret()
         if not secret:
+            self._auth_ctx = None
             return None
         token = extract_request_token(self.headers, raw_query)
-        status, payload = evaluate_token(token, secret=secret)
+        status, payload, ctx = authorize_usage_token(token, secret=secret)
+        self._auth_ctx = ctx if status == 200 else (ctx or {})
         if status == 200:
             return None
         try:
@@ -2585,6 +3384,140 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
         self._send_json(payload, status)
         return True
 
+    # --- /api/auth/* (시공사 계정 로그인·토큰 충전) --------------------------
+
+    def _handle_auth_me(self, raw_query):
+        """GET /api/auth/me — 계정 세션만 유효하면 연결 토큰 상태까지 돌려준다."""
+        secret = get_token_secret()
+        if not secret:
+            return self._send_json(
+                {
+                    "ok": False,
+                    "error": "TOKEN_SECRET_MISSING",
+                    "message": "TOKEN_SECRET 환경변수가 설정되지 않았습니다.",
+                },
+                503,
+            )
+        token = extract_request_token(self.headers, raw_query)
+        status, payload, account = verify_account_session(token, secret=secret)
+        if status != 200:
+            self._auth_ctx = {
+                "account": normalize_account_username((account or {}).get("username"))
+                if isinstance(account, dict) else "",
+                "tokenId": "",
+                "expiresAt": "",
+            }
+            return self._send_json(payload, status)
+        return self._send_json(payload, 200)
+
+    def _handle_auth_post(self, pathname):
+        """POST /api/auth/login · /api/auth/redeem-token"""
+        ip = client_ip(self.headers, self.client_address)
+        allowed, _remaining = RATE_LIMITER.allow(ip, rate_limit_per_min())
+        if not allowed:
+            self.close_connection = True
+            return self._send_json(
+                {
+                    "ok": False,
+                    "error": "rate_limited",
+                    "message": "요청이 너무 많습니다. 잠시 후 다시 시도해주세요.",
+                },
+                429,
+                {"Retry-After": str(RATE_WINDOW_SEC), "Connection": "close"},
+            )
+        secret = get_token_secret()
+        if not secret:
+            self.close_connection = True
+            return self._send_json(
+                {
+                    "ok": False,
+                    "error": "TOKEN_SECRET_MISSING",
+                    "message": "TOKEN_SECRET 환경변수가 설정되지 않았습니다.",
+                },
+                503,
+                {"Connection": "close"},
+            )
+        body_text = self._read_request_body()
+        if body_text is None:
+            self.close_connection = True
+            return self._send_json(
+                {"ok": False, "error": "BODY_TOO_LARGE", "message": "요청 본문이 너무 큽니다."},
+                413,
+                {"Connection": "close"},
+            )
+        data = self._parse_admin_body(body_text)
+        if data is None:
+            return self._send_json(
+                {"ok": False, "error": "INVALID_REQUEST", "message": "요청 형식이 올바르지 않습니다."},
+                400,
+            )
+
+        if pathname == AUTH_LOGIN_PATH:
+            username = normalize_account_username(data.get("username"))
+            password = str(data.get("password") or "")
+            if not username or not password:
+                return self._send_json(
+                    {"ok": False, "error": "INVALID_REQUEST", "message": "아이디와 비밀번호를 입력해주세요."},
+                    400,
+                )
+            try:
+                info = account_login(username, password, secret)
+            except AccountError as exc:
+                safe_log(
+                    "POST /api/auth/login refused: %s" % exc.code,
+                    secret,
+                    get_admin_password(),
+                    get_key(),
+                    get_kepco_key(),
+                )
+                return self._send_json(
+                    {"ok": False, "error": exc.code, "message": exc.message}, exc.status
+                )
+            return self._send_json(info, 200)
+
+        # POST /api/auth/redeem-token — 계정 세션만 확인(연결 토큰이 없거나 만료됐어도 된다)
+        raw_query = ""
+        try:
+            raw_query = urlsplit(self.path or "").query
+        except ValueError:
+            raw_query = ""
+        token = extract_request_token(self.headers, raw_query)
+        status, session_payload, account = verify_account_session(token, secret=secret)
+        self._auth_ctx = {
+            "account": normalize_account_username((account or {}).get("username"))
+            if isinstance(account, dict) else "",
+            "tokenId": "",
+            "expiresAt": "",
+        }
+        if status != 200:
+            return self._send_json(session_payload, status)
+        raw_token = str(data.get("token") or "").strip()
+        if not raw_token:
+            return self._send_json(
+                {"ok": False, "error": "TOKEN_REQUIRED", "message": "충전할 이용 토큰을 입력해주세요."},
+                400,
+            )
+        token_status, token_payload = evaluate_token(raw_token, secret=secret)
+        if token_status != 200:
+            mapped_status = 400 if token_status == 401 else 403
+            return self._send_json(
+                {
+                    "ok": False,
+                    "error": token_payload.get("error", "TOKEN_INVALID"),
+                    "message": token_payload.get("message", "이용 토큰이 올바르지 않습니다."),
+                },
+                mapped_status,
+            )
+        parsed = parse_token(raw_token)
+        clean_token = parsed[3] if parsed else raw_token
+        try:
+            info = account_set_token(account.get("username"), clean_token)
+        except AccountError as exc:
+            return self._send_json(
+                {"ok": False, "error": exc.code, "message": exc.message}, exc.status
+            )
+        return self._send_json(info, 200)
+
     # --- POST /admin/issue -------------------------------------------------
 
     def _handle_post(self):
@@ -2592,13 +3525,18 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
             pathname = urlsplit(self.path or "/").path
         except ValueError:
             return self._send_json({"error": "not_found"}, 404)
+        self._auth_ctx = None
+
+        # 시공사 계정 인증 POST (/api/auth/login, /api/auth/redeem-token)
+        if pathname in AUTH_POST_PATHS:
+            return self._handle_auth_post(pathname)
 
         # 인버터 중계 POST (/api/inverter/query, /api/inverter/sites)
         if pathname in INVERTER_POST_PATHS:
             return self._handle_inverter_post(pathname)
 
-        # 관리자 POST(/admin/issue, /admin/stats)만 예외 허용, 그 외 경로 POST는 기존대로 405
-        if pathname not in (ADMIN_ISSUE_PATH, ADMIN_STATS_PATH):
+        # 관리자 POST(/admin/issue, /admin/stats, /admin/accounts/*)만 예외 허용, 그 외 경로 POST는 기존대로 405
+        if pathname not in ADMIN_POST_PATHS:
             return self._method_not_allowed(self._allow_methods(pathname))
 
         admin_password = get_admin_password()
@@ -2635,6 +3573,11 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
                 {"ok": False, "error": "INVALID_REQUEST", "message": "요청 형식이 올바르지 않습니다."},
                 400,
             )
+
+        # 시공사 계정 관리 API (/admin/accounts/*). 관리자 비밀번호는 adminPassword 또는
+        # X-Admin-Password 헤더(log 목록·삭제는 기존 호환으로 password 도 허용)로 받는다.
+        if pathname in ADMIN_ACCOUNTS_PATHS:
+            return self._handle_admin_accounts_post(pathname, data, admin_password)
 
         password = str(data.get("password", "") or "")
         if not password or not hmac.compare_digest(password, admin_password):
@@ -2748,6 +3691,77 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
             200,
         )
 
+    def _handle_admin_accounts_post(self, pathname, data, admin_password):
+        """POST /admin/accounts/(list|create|update|delete) — 관리자 비밀번호 필수."""
+        data = dict(data)
+        provided = (self.headers.get("X-Admin-Password") or "").strip()
+        if not provided:
+            for key in ("adminPassword", "admin_password", "adminPw", "admin_pw"):
+                if str(data.get(key) or "").strip():
+                    provided = str(data.get(key)).strip()
+                    break
+        if not provided and pathname in (ADMIN_ACCOUNTS_LIST_PATH, ADMIN_ACCOUNTS_DELETE_PATH):
+            provided = str(data.get("password", "") or "").strip()
+        if not provided and pathname in (ADMIN_ACCOUNTS_CREATE_PATH, ADMIN_ACCOUNTS_UPDATE_PATH):
+            # 기존 관리자 API 처럼 password 자리에 관리자 비밀번호를 넣고, 계정 비밀번호를
+            # accountPassword / newPassword 로 보내는 경우도 허용한다.
+            alt = None
+            for key in ("accountPassword", "account_password", "newPassword", "new_password"):
+                if str(data.get(key) or "").strip():
+                    alt = key
+                    break
+            raw_password = str(data.get("password", "") or "").strip()
+            if alt is not None and raw_password and hmac.compare_digest(raw_password, admin_password):
+                provided = raw_password
+                data["password"] = str(data.get(alt)).strip()
+        if not provided or not hmac.compare_digest(provided, admin_password):
+            safe_log(
+                "POST %s refused: invalid admin password" % pathname,
+                get_token_secret(),
+                admin_password,
+                get_key(),
+                get_kepco_key(),
+            )
+            return self._send_json(
+                {"ok": False, "error": "INVALID_PASSWORD", "message": "관리자 비밀번호가 올바르지 않습니다."},
+                401,
+            )
+        secret = get_token_secret()
+        try:
+            if pathname == ADMIN_ACCOUNTS_LIST_PATH:
+                accounts = list_accounts_info(secret=secret)
+                return self._send_json({"ok": True, "count": len(accounts), "accounts": accounts}, 200)
+            if pathname == ADMIN_ACCOUNTS_CREATE_PATH:
+                account = account_create(data)
+                info = account_public_info(account, secret=secret)
+                info["ok"] = True
+                safe_log(
+                    "POST /admin/accounts/create created username=%s" % info["username"],
+                    secret, admin_password, get_key(), get_kepco_key(),
+                )
+                return self._send_json(info, 200)
+            if pathname == ADMIN_ACCOUNTS_UPDATE_PATH:
+                account = account_update(data)
+                info = account_public_info(account, secret=secret)
+                info["ok"] = True
+                safe_log(
+                    "POST /admin/accounts/update updated username=%s" % info["username"],
+                    secret, admin_password, get_key(), get_kepco_key(),
+                )
+                return self._send_json(info, 200)
+            if pathname == ADMIN_ACCOUNTS_DELETE_PATH:
+                deleted = account_delete(data.get("username"))
+                safe_log(
+                    "POST /admin/accounts/delete deleted username=%s" % deleted,
+                    secret, admin_password, get_key(), get_kepco_key(),
+                )
+                return self._send_json({"ok": True, "deleted": deleted}, 200)
+        except AccountError as exc:
+            return self._send_json(
+                {"ok": False, "error": exc.code, "message": exc.message}, exc.status
+            )
+        return self._send_json({"ok": False, "error": "not_found"}, 404)
+
     def _handle_inverter_post(self, pathname):
         """POST /api/inverter/query · /api/inverter/sites (이용 토큰 인증)."""
         ip = client_ip(self.headers, self.client_address)
@@ -2770,8 +3784,10 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
             raw_query = ""
         token = extract_request_token(self.headers, raw_query)
         secret = get_token_secret()
+        self._auth_ctx = None
         if secret:
-            status, payload = evaluate_token(token, secret=secret)
+            status, payload, ctx = authorize_usage_token(token, secret=secret)
+            self._auth_ctx = ctx if status == 200 else (ctx or {})
             if status != 200:
                 self.close_connection = True
                 self._record_access(pathname, status, token=token, ip=ip)
@@ -2799,12 +3815,11 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
                 400,
             )
 
-        token_id, _expires = inspect_token_for_stats(token)
         try:
             if pathname == INVERTER_QUERY_PATH:
                 result = inverter_query(data)
             else:
-                key = _inverter_token_key(token_id)
+                key = inverter_owner_key(token, getattr(self, "_auth_ctx", None))
                 sites = inverter_sites_save(key, data.get("sites"))
                 result = {"ok": True, "tokenId": key, "count": len(sites), "sites": sites}
         except InverterRelayError as exc:
