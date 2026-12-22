@@ -77,8 +77,9 @@ VWorld 프록시 서버 (클라우드타입 Cloudtype 배포용)
       (앱이 보낸 apiKey는 버리고 서버의 KEPCO_KEY를 apiKey로 채운다.)
   GET /api/inverter/sites                                   토큰별 등록 발전소 목록 조회 (이용 토큰 인증)
   POST /api/inverter/sites                                  토큰별 등록 발전소 목록 저장 (이용 토큰 인증)
-  POST /api/inverter/query                                  인버터 조회 중계 (KACO WMS · SMA Sunny WebBox, 이용 토큰 인증)
+  POST /api/inverter/query                                  인버터 조회 중계 (KACO WMS · SMA Sunny WebBox · 현대/Chint CPS Modbus, 이용 토큰 인증)
       · 조회 전용 화이트리스트, SSRF(사설·내부망 IP) 차단, 20초 메모리 캐시(force 시 우회)
+      · hyundaiChint: Chint/CPS 403X Modbus FC04(Read Input Registers) 읽기 전용(쓰기 없음)
 
 그 밖의 경로는 404, GET 외 메서드는 405(OPTIONS 제외, /admin/issue·/admin/stats·/api/inverter/* POST 만 예외)로 응답한다.
 접속 현황은 서버 메모리에만 쌓이며(서버 재시작 시 초기화), 관리자 비밀번호를 확인한 응답에만 담는다.
@@ -2064,13 +2065,16 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
 
 
 # ---------------------------------------------------------------------------
-# 인버터 모니터링 중계 (KACO WMS · SMA Sunny WebBox)
+# 인버터 모니터링 중계 (KACO WMS · SMA Sunny WebBox · 현대/Chint CPS Modbus)
 #
 #  · POST /api/inverter/query   현장 인버터 조회를 대신 실행해 JSON으로 돌려준다.
 #      KACO WMS    : http://<host>:<port>/cgi-bin/simpleserver  (SOAP XML)
 #                    조회 명령 1(상태) · 100(발전량) · 27(일 상세) · 28(일 합계) · 29(월 합계)만 허용
 #      SMA WebBox : http://<host>:<port>/rpc  (JSON-RPC)
 #                    GetPlantOverview · GetDevices · GetProcessData만 허용
+#      현대 Chint  : <host>:<port>  TCP (rtuOverTcp = SlaveAddr+PDU+CRC16 LE / modbusTcp = MBAP 7바이트+PDU)
+#                    HD현대 H125 (HPC-125HL-V2-OU, Shanghai Chint Power Systems) · CPS 403X Modbus
+#                    FC04 Read Input Registers(0x0000~0x0045, 70개)만 허용 — 쓰기(FC05/06/15/16) 없음
 #  · GET/POST /api/inverter/sites   이용 토큰 ID별 발전소 목록을 서버 데이터 파일에 보관
 #
 #  SSRF 방어: 호스트를 DNS로 풀어 공인 IP(ipaddress.is_global)인지 확인하고,
@@ -2090,13 +2094,95 @@ MAX_INVERTER_RESPONSE_BYTES = 2 * 1024 * 1024
 INVERTER_MAX_SITES = 50
 INVERTER_ALLOW_PRIVATE_ENV = "INVERTER_ALLOW_PRIVATE_HOSTS"
 INVERTER_DATA_DIR_ENV = "INVERTER_DATA_DIR"
-INVERTER_TYPES = ("kaco_wms", "sma_webbox")
+INVERTER_TYPE_KACO = "kaco_wms"
+INVERTER_TYPE_SMA = "sma_webbox"
+INVERTER_TYPE_CHINT = "hyundaiChint"
+INVERTER_TYPES = (INVERTER_TYPE_KACO, INVERTER_TYPE_SMA, INVERTER_TYPE_CHINT)
+# type 문자열은 대소문자·별칭을 허용하되 저장·응답에는 INVERTER_TYPES 의 정식 표기를 쓴다.
+INVERTER_TYPE_ALIASES = {
+    "kaco_wms": INVERTER_TYPE_KACO,
+    "sma_webbox": INVERTER_TYPE_SMA,
+    "hyundaichint": INVERTER_TYPE_CHINT,
+    "hyundai_chint": INVERTER_TYPE_CHINT,
+    "chint": INVERTER_TYPE_CHINT,
+    "cps": INVERTER_TYPE_CHINT,
+    "chintmodbus": INVERTER_TYPE_CHINT,
+    "chint_modbus": INVERTER_TYPE_CHINT,
+    "hdhyundai": INVERTER_TYPE_CHINT,
+}
 KACO_ALLOWED_COMMANDS = frozenset({1, 100, 27, 28, 29})
 KACO_STAT_COMMANDS = frozenset({27, 28, 29})
 KACO_MAX_GROUP = 6
 SMA_ALLOWED_PROCS = frozenset({"GetPlantOverview", "GetDevices", "GetProcessData"})
 SMA_PROCESS_DATA_MAX_DEVICES = 5  # 규격상 GetProcessData 한 요청에 최대 5대
 SMA_PROCESS_DATA_MAX_TOTAL = 50
+# --- HD현대에너지솔루션 H125 (HPC-125HL-V2-OU, Shanghai Chint Power Systems) ---
+#  CPS 공식 "100 kW-480 V & 50 kW-208 V Inverter Protocol (CPS 403X)" / Data-Mapping-Three-Phase
+#  - 0-based addressing, Big endian(High word first), Function Code 0x04 (Read Input Registers)
+#  - RS-485 기본: 9600 bps, 8N1, Unit ID 1 — TCP 변환기·게이트웨이(502 / 8899 / 26 등)를 거쳐 접속
+#  - 전송 방식 2가지: rtuOverTcp(SlaveAddr + PDU + CRC16-Modbus LE) / modbusTcp(MBAP 7바이트 + PDU, CRC 없음)
+#  - 구현 규격은 kaco_monitor_app/lib/chint_modbus_client.dart 와 100% 동일하게 맞춘다.
+CHINT_DEFAULT_PORT = 502
+CHINT_DEFAULT_UNIT_ID = 1
+CHINT_UNIT_ID_MIN = 1
+CHINT_UNIT_ID_MAX = 247
+CHINT_MODBUS_TRANSPORTS = ("rtuOverTcp", "modbusTcp")
+CHINT_DEFAULT_TRANSPORT = "rtuOverTcp"
+CHINT_CONNECT_TIMEOUT_SEC = 5.0
+CHINT_RESPONSE_TIMEOUT_SEC = 5.0
+CHINT_MAX_FRAME_BYTES = 1024
+CHINT_FUNCTION_READ_INPUT_REGISTERS = 0x04
+CHINT_BLOCK_START = 0x0000
+CHINT_BLOCK_QTY = 0x0046  # 0x0000~0x0045 = 70개
+CHINT_SPLIT_FIRST_START = 0x0000
+CHINT_SPLIT_FIRST_QTY = 0x0020  # 32개
+CHINT_SPLIT_SECOND_START = 0x0020
+CHINT_SPLIT_SECOND_QTY = 0x0026  # 38개
+CHINT_REG_DEVICE_TYPE = 0x0000
+CHINT_REG_SERIAL_START = 0x0006
+CHINT_REG_SERIAL_COUNT = 4  # 0x0006~0x0009 (BCD)
+CHINT_REG_MODEL_START = 0x000A
+CHINT_REG_MODEL_COUNT = 10  # 0x000A~0x0013 (ASCII 20자)
+CHINT_REG_TYIELD = 0x0016  # 0x0016~0x0017 (u32, kWh)
+CHINT_REG_DYIELD = 0x0018  # u16 ×0.1 kWh
+CHINT_REG_PF = 0x001A  # i16 ×0.001
+CHINT_REG_PMAX = 0x001B  # u16 ×0.1 kW
+CHINT_REG_RUNTIME = 0x001C  # u16 ×0.1 min
+CHINT_REG_PAC = 0x001D  # u16 ×0.1 kW
+CHINT_REG_SAC = 0x001E  # u16 ×0.1 kVA
+CHINT_REG_UAB = 0x001F
+CHINT_REG_UBC = 0x0020
+CHINT_REG_UCA = 0x0021
+CHINT_REG_IA = 0x0022
+CHINT_REG_IB = 0x0023
+CHINT_REG_IC = 0x0024
+CHINT_REG_FREQ = 0x002B  # u16 ×0.1 Hz
+CHINT_REG_MODULE_TEMP = 0x002C  # i16 ×0.1 ℃ (방열판)
+CHINT_REG_AMBIENT_TEMP = 0x002D  # i16 ×0.1 ℃ (내부)
+CHINT_REG_MODE = 0x002F  # u16 비트 플래그
+CHINT_REG_QAC = 0x003B  # i16 ×0.1 kVAR
+CHINT_REG_PDC = 0x0045  # u16 ×0.1 kW
+CHINT_MODE_FAULT = 0x8000
+CHINT_MODE_CHECK = 0x4000
+CHINT_MODE_STANDBY = 0x2000
+CHINT_MODE_RUNNING = 0x1000
+CHINT_MODE_DERATE = 0x0800
+CHINT_MODE_FLAGS = (
+    (CHINT_MODE_FAULT, "Fault"),
+    (CHINT_MODE_CHECK, "Check"),
+    (CHINT_MODE_STANDBY, "Standby"),
+    (CHINT_MODE_RUNNING, "Running"),
+    (CHINT_MODE_DERATE, "Derate"),
+)
+_CHINT_EXCEPTION_NAMES = {
+    1: "Illegal Function",
+    2: "Illegal Data Address",
+    3: "Illegal Data Value",
+    4: "Server Device Failure",
+    5: "Acknowledge",
+    6: "Server Device Busy",
+    11: "Gateway Target Failed",
+}
 PRIVATE_HOST_MESSAGE = "클라우드 서버에서는 내부망 IP에 접속할 수 없습니다. DDNS 또는 공인 IP를 입력해 주세요."
 
 KACO_DIO_BITS = {
@@ -2128,7 +2214,10 @@ KACO_STATUS_INT_TAGS = (
 
 _INVERTER_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?$")
 _SITE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
-_SITE_READONLY_KEYS = ("id", "name", "type", "host", "port", "password")
+_SITE_READONLY_KEYS = (
+    "id", "name", "type", "host", "port", "password",
+    "model", "unitId", "modbusTransport",
+)
 
 
 class InverterRelayError(Exception):
@@ -2580,18 +2669,569 @@ def sma_process_data(host, port, addrs, password_md5, params):
     return {"devices": merged}
 
 
+# --- HD현대 Chint / CPS 403X Modbus (FC04 Read Input Registers) ---------------
+#  kaco_monitor_app/lib/chint_modbus_client.dart 의 프레임 형식·검증·해석 규칙을
+#  Python 표준 라이브러리(socket)로 그대로 옮긴 읽기 전용 구현. 쓰기 기능은 없다.
+
+
+def normalize_inverter_type(raw):
+    """type 문자열(대소문자·별칭 허용) → 정식 표기. 알 수 없으면 빈 문자열."""
+    key = str(raw or "").strip().lower()
+    return INVERTER_TYPE_ALIASES.get(key, "")
+
+
+def inverter_default_port(itype):
+    if itype == INVERTER_TYPE_KACO:
+        return 81
+    if itype == INVERTER_TYPE_SMA:
+        return 80
+    return CHINT_DEFAULT_PORT
+
+
+def chint_modbus_exception_name(code):
+    return _CHINT_EXCEPTION_NAMES.get(code, "Unknown")
+
+
+def chint_crc16_modbus(data):
+    """CRC16-Modbus (다항식 0xA001 반사, 초기값 0xFFFF). 반환값은 16비트 정수."""
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= int(byte) & 0xFF
+        for _ in range(8):
+            if crc & 1:
+                crc = (crc >> 1) ^ 0xA001
+            else:
+                crc >>= 1
+    return crc & 0xFFFF
+
+
+def chint_append_crc16(pdu):
+    """PDU 끝에 CRC16-Modbus 를 Low byte → High byte 순서(LE)로 붙인다."""
+    crc = chint_crc16_modbus(pdu)
+    return list(pdu) + [crc & 0xFF, (crc >> 8) & 0xFF]
+
+
+def chint_verify_crc16(frame):
+    """프레임 끝 2바이트(LE)의 CRC16-Modbus 가 앞부분과 맞는지 확인한다."""
+    if len(frame) < 4:
+        return False
+    body = frame[:-2]
+    got = ((frame[-1] & 0xFF) << 8) | (frame[-2] & 0xFF)
+    return got == chint_crc16_modbus(body)
+
+
+def build_chint_rtu_request(unit_id, start, qty, function_code=CHINT_FUNCTION_READ_INPUT_REGISTERS):
+    """RTU over TCP 요청 프레임: SlaveAddr + FC + Start(2) + Qty(2) + CRC16(LE)."""
+    pdu = [
+        unit_id & 0xFF,
+        function_code & 0xFF,
+        (start >> 8) & 0xFF,
+        start & 0xFF,
+        (qty >> 8) & 0xFF,
+        qty & 0xFF,
+    ]
+    return chint_append_crc16(pdu)
+
+
+def build_chint_modbus_tcp_request(transaction_id, unit_id, start, qty, function_code=CHINT_FUNCTION_READ_INPUT_REGISTERS):
+    """Modbus TCP 요청 프레임: MBAP 7바이트(트랜잭션 ID 2 + 프로토콜 ID 2 + 길이 2 + Unit ID 1) + PDU."""
+    return [
+        (transaction_id >> 8) & 0xFF,
+        transaction_id & 0xFF,
+        0x00,
+        0x00,
+        0x00,
+        0x06,
+        unit_id & 0xFF,
+        function_code & 0xFF,
+        (start >> 8) & 0xFF,
+        start & 0xFF,
+        (qty >> 8) & 0xFF,
+        qty & 0xFF,
+    ]
+
+
+def format_hex_bytes(data):
+    return " ".join("%02X" % (int(b) & 0xFF) for b in data)
+
+
+class ChintModbusError(Exception):
+    """Chint/CPS Modbus 프레임·전송 오류. exception_code 가 있으면 모드버스 예외 응답."""
+
+    def __init__(self, message, exception_code=None, is_timeout=False):
+        super().__init__(message)
+        self.message = message
+        self.exception_code = exception_code
+        self.is_timeout = is_timeout
+
+
+def parse_chint_rtu_response(
+    frame,
+    expected_unit_id,
+    expected_function_code=CHINT_FUNCTION_READ_INPUT_REGISTERS,
+    expected_qty=None,
+):
+    """RTU over TCP 응답 프레임 → 레지스터 목록(16비트 Big endian)."""
+    if len(frame) < 5:
+        raise ChintModbusError("잘못된 응답: 프레임이 너무 짧음 (%d바이트)" % len(frame))
+    if not chint_verify_crc16(frame):
+        raise ChintModbusError("CRC16 불일치 (응답 손상 또는 프레임 형식 오류)")
+    unit = frame[0] & 0xFF
+    if unit != expected_unit_id:
+        raise ChintModbusError("Unit ID 불일치 (응답 %d, 기대 %d)" % (unit, expected_unit_id))
+    fc = frame[1] & 0xFF
+    if fc & 0x80:
+        code = frame[2] & 0xFF
+        raise ChintModbusError(
+            "Modbus 예외 응답: 기능 0x%X · 코드 %d (%s)" % (fc & 0x7F, code, chint_modbus_exception_name(code)),
+            exception_code=code,
+        )
+    if fc != expected_function_code:
+        raise ChintModbusError(
+            "예상치 않은 기능 코드 0x%X (기대 0x%X)" % (fc, expected_function_code)
+        )
+    byte_count = frame[2] & 0xFF
+    if byte_count % 2 == 1:
+        raise ChintModbusError("바이트 수가 홀수입니다 (%d)" % byte_count)
+    if len(frame) != 3 + byte_count + 2:
+        raise ChintModbusError(
+            "프레임 길이 불일치: 바이트 수 %d → 기대 %d바이트, 실제 %d바이트"
+            % (byte_count, 3 + byte_count + 2, len(frame))
+        )
+    regs = []
+    for i in range(byte_count // 2):
+        hi = 3 + i * 2
+        regs.append(((frame[hi] & 0xFF) << 8) | (frame[hi + 1] & 0xFF))
+    if expected_qty is not None and len(regs) != expected_qty:
+        raise ChintModbusError("레지스터 개수 불일치 (응답 %d개, 기대 %d개)" % (len(regs), expected_qty))
+    return regs
+
+
+def parse_chint_modbus_tcp_response(
+    frame,
+    expected_transaction_id,
+    expected_unit_id,
+    expected_function_code=CHINT_FUNCTION_READ_INPUT_REGISTERS,
+    expected_qty=None,
+):
+    """Modbus TCP 응답 프레임(MBAP + PDU) → 레지스터 목록."""
+    if len(frame) < 6:
+        raise ChintModbusError("잘못된 응답: 프레임이 너무 짧음 (%d바이트)" % len(frame))
+    tx_id = ((frame[0] & 0xFF) << 8) | (frame[1] & 0xFF)
+    proto = ((frame[2] & 0xFF) << 8) | (frame[3] & 0xFF)
+    length = ((frame[4] & 0xFF) << 8) | (frame[5] & 0xFF)
+    if proto != 0:
+        raise ChintModbusError("MBAP 프로토콜 ID가 Modbus(0)이 아닙니다 (0x%X)" % proto)
+    if tx_id != expected_transaction_id:
+        raise ChintModbusError("트랜잭션 ID 불일치 (응답 %d, 기대 %d)" % (tx_id, expected_transaction_id))
+    if length < 3:
+        raise ChintModbusError("MBAP 길이 필드가 너무 작습니다 (%d)" % length)
+    if len(frame) != 6 + length:
+        raise ChintModbusError(
+            "프레임 길이 불일치: MBAP 길이 %d → 기대 %d바이트, 실제 %d바이트"
+            % (length, 6 + length, len(frame))
+        )
+    unit = frame[6] & 0xFF
+    if unit != expected_unit_id:
+        raise ChintModbusError("Unit ID 불일치 (응답 %d, 기대 %d)" % (unit, expected_unit_id))
+    fc = frame[7] & 0xFF
+    if fc & 0x80:
+        code = frame[8] & 0xFF
+        raise ChintModbusError(
+            "Modbus 예외 응답: 기능 0x%X · 코드 %d (%s)" % (fc & 0x7F, code, chint_modbus_exception_name(code)),
+            exception_code=code,
+        )
+    if fc != expected_function_code:
+        raise ChintModbusError(
+            "예상치 않은 기능 코드 0x%X (기대 0x%X)" % (fc, expected_function_code)
+        )
+    byte_count = frame[8] & 0xFF
+    if byte_count % 2 == 1:
+        raise ChintModbusError("바이트 수가 홀수입니다 (%d)" % byte_count)
+    if length != 3 + byte_count:
+        raise ChintModbusError(
+            "MBAP 길이 불일치: 길이 %d, 바이트 수 %d (기대 %d)" % (length, byte_count, 3 + byte_count)
+        )
+    regs = []
+    for i in range(byte_count // 2):
+        hi = 9 + i * 2
+        regs.append(((frame[hi] & 0xFF) << 8) | (frame[hi + 1] & 0xFF))
+    if expected_qty is not None and len(regs) != expected_qty:
+        raise ChintModbusError("레지스터 개수 불일치 (응답 %d개, 기대 %d개)" % (len(regs), expected_qty))
+    return regs
+
+
+def _chint_u16(regs, addr):
+    return regs[addr] & 0xFFFF
+
+
+def _chint_s16(regs, addr):
+    v = regs[addr] & 0xFFFF
+    return v - 0x10000 if v >= 0x8000 else v
+
+
+def decode_chint_serial_bcd(regs):
+    """0x0006~0x0009 (4 regs = 16 BCD nibble) → 시리얼 번호 문자열."""
+    digits = []
+    all_bcd = True
+    for i in range(CHINT_REG_SERIAL_COUNT):
+        r = _chint_u16(regs, CHINT_REG_SERIAL_START + i)
+        for shift in (12, 8, 4, 0):
+            d = (r >> shift) & 0xF
+            if d > 9:
+                all_bcd = False
+            digits.append("%X" % d)
+    text = "".join(digits)
+    if not all_bcd:
+        return text
+    stripped = text.lstrip("0")
+    return stripped if stripped else "0"
+
+
+def decode_chint_ascii(regs, start, count):
+    """ASCII 문자열 레지스터(1 reg = 2 chars, Big endian) → 문자열 (앞뒤 NUL·공백 제거)."""
+    raw = bytearray()
+    for i in range(count):
+        r = _chint_u16(regs, start + i)
+        raw.append((r >> 8) & 0xFF)
+        raw.append(r & 0xFF)
+    begin = 0
+    end = len(raw)
+    while begin < end and raw[begin] in (0x00, 0x20):
+        begin += 1
+    while end > begin and raw[end - 1] in (0x00, 0x20):
+        end -= 1
+    return bytes(raw[begin:end]).decode("latin-1").strip()
+
+
+def chint_mode_label(raw):
+    """Mode (0x002F) 비트 플래그 → 사람이 읽는 이름 (Dart chintModeLabel 과 동일)."""
+    m = raw & 0xFFFF
+    if m & CHINT_MODE_FAULT:
+        return "고장 (Fault)"
+    if m & CHINT_MODE_CHECK:
+        return "점검 (Check)"
+    if m & CHINT_MODE_RUNNING:
+        if m & CHINT_MODE_DERATE:
+            return "운전 중 · 감발 (Running/Derate)"
+        return "운전 중 (Running)"
+    if m & CHINT_MODE_DERATE:
+        return "감발 운전 (Derate)"
+    if m & CHINT_MODE_STANDBY:
+        return "대기 (Standby)"
+    return "상태 없음 (0x%04X)" % m
+
+
+def chint_mode_labels(raw):
+    """켜져 있는 Mode 비트 이름 목록 (Fault·Check·Standby·Running·Derate)."""
+    m = raw & 0xFFFF
+    return [name for bit, name in CHINT_MODE_FLAGS if m & bit]
+
+
+def parse_chint_status(registers):
+    """0x0000~0x0045 (70개) 레지스터 → CPS 403X 실시간 값 dict (÷10·÷1000 등 환산)."""
+    if len(registers) < CHINT_BLOCK_QTY:
+        raise ChintModbusError(
+            "레지스터 블록이 짧습니다 (%d개, 기대 %d개)" % (len(registers), CHINT_BLOCK_QTY)
+        )
+    regs = [int(v) & 0xFFFF for v in registers[:CHINT_BLOCK_QTY]]
+    total_kwh = float(
+        (_chint_u16(regs, CHINT_REG_TYIELD) << 16) | _chint_u16(regs, CHINT_REG_TYIELD + 1)
+    )
+    pac_kw = _chint_u16(regs, CHINT_REG_PAC) / 10.0
+    pdc_kw = _chint_u16(regs, CHINT_REG_PDC) / 10.0
+    eff_pct = None if pdc_kw <= 0.001 else pac_kw / pdc_kw * 100.0
+    mode = _chint_u16(regs, CHINT_REG_MODE)
+    return {
+        "pacKw": pac_kw,
+        "pdcKw": pdc_kw,
+        "dailyKwh": _chint_u16(regs, CHINT_REG_DYIELD) / 10.0,
+        "totalKwh": total_kwh,
+        "pf": _chint_s16(regs, CHINT_REG_PF) / 1000.0,
+        "freqHz": _chint_u16(regs, CHINT_REG_FREQ) / 10.0,
+        "sacKva": _chint_u16(regs, CHINT_REG_SAC) / 10.0,
+        "qacKvar": _chint_s16(regs, CHINT_REG_QAC) / 10.0,
+        "pmaxKw": _chint_u16(regs, CHINT_REG_PMAX) / 10.0,
+        "runMin": _chint_u16(regs, CHINT_REG_RUNTIME) / 10.0,
+        "effPct": eff_pct,
+        "uab": _chint_u16(regs, CHINT_REG_UAB) / 10.0,
+        "ubc": _chint_u16(regs, CHINT_REG_UBC) / 10.0,
+        "uca": _chint_u16(regs, CHINT_REG_UCA) / 10.0,
+        "ia": _chint_s16(regs, CHINT_REG_IA) / 10.0,
+        "ib": _chint_s16(regs, CHINT_REG_IB) / 10.0,
+        "ic": _chint_s16(regs, CHINT_REG_IC) / 10.0,
+        "moduleTemp": _chint_s16(regs, CHINT_REG_MODULE_TEMP) / 10.0,
+        "ambientTemp": _chint_s16(regs, CHINT_REG_AMBIENT_TEMP) / 10.0,
+        "mode": mode,
+        "modeHex": "0x%04X" % mode,
+        "modeLabel": chint_mode_label(mode),
+        "modeLabels": chint_mode_labels(mode),
+        "deviceType": _chint_u16(regs, CHINT_REG_DEVICE_TYPE),
+        "serialNumber": decode_chint_serial_bcd(regs),
+        "model": decode_chint_ascii(regs, CHINT_REG_MODEL_START, CHINT_REG_MODEL_COUNT),
+    }
+
+
+def _chint_transport_label(transport):
+    return "Modbus TCP" if transport == "modbusTcp" else "RTU over TCP"
+
+
+def _chint_timeout_message():
+    return "응답 시간 초과 (%dms 동안 응답 없음)" % int(round(CHINT_RESPONSE_TIMEOUT_SEC * 1000))
+
+
+def _chint_recv_more(sock, buf, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ChintModbusError(_chint_timeout_message(), is_timeout=True)
+    sock.settimeout(remaining)
+    try:
+        chunk = sock.recv(4096)
+    except socket.timeout:
+        raise ChintModbusError(_chint_timeout_message(), is_timeout=True)
+    except OSError as exc:
+        raise ChintModbusError("소켓 오류: %s" % exc)
+    if not chunk:
+        raise ChintModbusError("연결이 닫혔습니다 (상대방이 연결을 끊음)")
+    buf.extend(chunk)
+    if len(buf) > CHINT_MAX_FRAME_BYTES:
+        raise ChintModbusError("응답이 너무 큽니다 (%d바이트 초과)" % CHINT_MAX_FRAME_BYTES)
+
+
+def _chint_extract_frame(transport, buf):
+    """buf 앞부분에서 응답 프레임 1개를 꺼낸다. 아직 덜 왔으면 None."""
+    if transport == "modbusTcp":
+        if len(buf) < 6:
+            return None
+        length = ((buf[4] & 0xFF) << 8) | (buf[5] & 0xFF)
+        if length < 2 or length > 254:
+            # 비정상 MBAP 길이 → 버퍼 전체를 돌려 파서가 오류를 설명하게 한다
+            frame = bytes(buf)
+            del buf[:]
+            return frame
+        if len(buf) < 6 + length:
+            return None
+        frame = bytes(buf[:6 + length])
+        del buf[:6 + length]
+        return frame
+    # RTU over TCP
+    if len(buf) < 2:
+        return None
+    fc = buf[1] & 0xFF
+    if fc & 0x80:
+        total = 5  # Unit + FC(+0x80) + ExceptionCode + CRC(2)
+    else:
+        if len(buf) < 3:
+            return None
+        byte_count = buf[2] & 0xFF
+        total = 3 + byte_count + 2
+        if total > 260:
+            frame = bytes(buf)
+            del buf[:]
+            return frame
+    if len(buf) < total:
+        return None
+    frame = bytes(buf[:total])
+    del buf[:total]
+    return frame
+
+
+def chint_read_input_registers(sock, buf, transport, unit_id, start, qty, tx_state, logs):
+    """FC04 Read Input Registers 1회 요청/응답. 요청·응답 HEX 를 logs 에 남긴다."""
+    if unit_id < CHINT_UNIT_ID_MIN or unit_id > CHINT_UNIT_ID_MAX:
+        raise ChintModbusError("Unit ID는 1~247 사이여야 합니다 (현재 %d)" % unit_id)
+    if qty < 1 or qty > 125:
+        raise ChintModbusError("한 번에 읽을 수 있는 레지스터는 1~125개입니다 (요청 %d개)" % qty)
+    if start < 0 or start + qty > 0x10000:
+        raise ChintModbusError("레지스터 주소 범위를 벗어났습니다 (start=%d, qty=%d)" % (start, qty))
+
+    tx_id = 0
+    if transport == "modbusTcp":
+        tx_state["tx_id"] = (tx_state["tx_id"] + 1) & 0xFFFF
+        if tx_state["tx_id"] == 0:
+            tx_state["tx_id"] = 1
+        tx_id = tx_state["tx_id"]
+        request = build_chint_modbus_tcp_request(tx_id, unit_id, start, qty)
+    else:
+        request = build_chint_rtu_request(unit_id, start, qty)
+
+    label = "FC04 0x%04X ×%d (%s)" % (start, qty, _chint_transport_label(transport))
+    started = time.monotonic()
+    started_at = now_kst().strftime("%Y-%m-%d %H:%M:%S")
+    response_bytes = b""
+    ok = False
+    error_text = None
+    exception_code = None
+    try:
+        sock.sendall(bytes(request))
+        deadline = time.monotonic() + CHINT_RESPONSE_TIMEOUT_SEC
+        frame = None
+        while frame is None:
+            frame = _chint_extract_frame(transport, buf)
+            if frame is None:
+                _chint_recv_more(sock, buf, deadline)
+        response_bytes = frame
+        if transport == "modbusTcp":
+            regs = parse_chint_modbus_tcp_response(
+                frame,
+                expected_transaction_id=tx_id,
+                expected_unit_id=unit_id,
+                expected_qty=qty,
+            )
+        else:
+            regs = parse_chint_rtu_response(frame, expected_unit_id=unit_id, expected_qty=qty)
+        ok = True
+        return regs
+    except ChintModbusError as exc:
+        error_text = exc.message
+        exception_code = exc.exception_code
+        if not response_bytes and buf:
+            response_bytes = bytes(buf)
+            del buf[:]
+        raise
+    except OSError as exc:
+        error_text = "전송 오류: %s" % exc
+        raise ChintModbusError(error_text)
+    finally:
+        logs.append({
+            "label": label,
+            "start": start,
+            "qty": qty,
+            "functionCode": CHINT_FUNCTION_READ_INPUT_REGISTERS,
+            "unitId": unit_id,
+            "transport": transport,
+            "transportLabel": _chint_transport_label(transport),
+            "requestHex": format_hex_bytes(request),
+            "responseHex": format_hex_bytes(response_bytes) if response_bytes else "",
+            "ok": ok,
+            "error": error_text,
+            "exceptionCode": exception_code,
+            "elapsedMs": int(round((time.monotonic() - started) * 1000)),
+            "time": started_at,
+        })
+
+
+def _chint_connect(addrs, port, timeout):
+    last_error = None
+    for addr in addrs:
+        sock = None
+        try:
+            sock = socket.create_connection((addr, port), timeout=timeout)
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            return sock
+        except OSError as exc:
+            last_error = exc
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    if last_error is not None:
+        raise InverterRelayError(
+            "UPSTREAM_UNREACHABLE",
+            "인버터에 연결하지 못했습니다. 호스트·포트와 현장 인터넷 연결을 확인해 주세요.",
+            502,
+        )
+    raise InverterRelayError("UPSTREAM_UNREACHABLE", "인버터에 연결하지 못했습니다.", 502)
+
+
+def _chint_error_to_relay(exc):
+    if exc.is_timeout:
+        return InverterRelayError(
+            "CHINT_TIMEOUT",
+            "%s — 배선·Unit ID·전송 방식(RTU over TCP / Modbus TCP)과 TCP 포트(502 / 8899 / 26)를 확인해 주세요."
+            % exc.message,
+            504,
+        )
+    if exc.exception_code is not None:
+        return InverterRelayError("CHINT_EXCEPTION", exc.message, 502)
+    return InverterRelayError("INVALID_RESPONSE", exc.message, 502)
+
+
+def chint_read_status(addrs, port, unit_id, transport):
+    """0x0000~0x0045(70개) FC04 읽기 → 해석 dict.
+
+    장비가 긴 블록(70개)을 예외 응답으로 거부하면 두 블록(0x0000×32, 0x0020×38)으로
+    나눠 다시 읽는다. 타임아웃·CRC 오류 등은 재시도하지 않는다(Dart 클라이언트와 동일).
+    반환 dict 에는 진단용 `rawHex` 요청/응답 로그가 함께 들어간다.
+    """
+    logs = []
+    sock = _chint_connect(addrs, port, CHINT_CONNECT_TIMEOUT_SEC)
+    buf = bytearray()
+    tx_state = {"tx_id": 0}
+    try:
+        try:
+            registers = chint_read_input_registers(
+                sock, buf, transport, unit_id, CHINT_BLOCK_START, CHINT_BLOCK_QTY, tx_state, logs
+            )
+        except ChintModbusError as exc:
+            if exc.exception_code is None:
+                raise
+            first = chint_read_input_registers(
+                sock, buf, transport, unit_id,
+                CHINT_SPLIT_FIRST_START, CHINT_SPLIT_FIRST_QTY, tx_state, logs,
+            )
+            second = chint_read_input_registers(
+                sock, buf, transport, unit_id,
+                CHINT_SPLIT_SECOND_START, CHINT_SPLIT_SECOND_QTY, tx_state, logs,
+            )
+            registers = first + second
+    except ChintModbusError as exc:
+        raise _chint_error_to_relay(exc)
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    try:
+        status = parse_chint_status(registers)
+    except ChintModbusError as exc:
+        raise _chint_error_to_relay(exc)
+    status["rawHex"] = logs
+    return status
+
+
+def clean_chint_unit_id(value):
+    if value is None or str(value).strip() == "":
+        return CHINT_DEFAULT_UNIT_ID
+    unit_id = _as_int(value, "unitId", "INVALID_UNIT_ID")
+    if unit_id < CHINT_UNIT_ID_MIN or unit_id > CHINT_UNIT_ID_MAX:
+        raise InverterRelayError("INVALID_UNIT_ID", "Unit ID는 1~247 사이여야 합니다.", 400)
+    return unit_id
+
+
+def clean_chint_transport(value):
+    text = str(value or "").strip().lower()
+    if not text:
+        return CHINT_DEFAULT_TRANSPORT
+    if text in ("rtuovertcp", "rtu_over_tcp", "rtu"):
+        return "rtuOverTcp"
+    if text in ("modbustcp", "modbus_tcp", "mbap", "tcp"):
+        return "modbusTcp"
+    raise InverterRelayError(
+        "INVALID_TRANSPORT", "modbusTransport는 rtuOverTcp 또는 modbusTcp 중 하나여야 합니다.", 400
+    )
+
+
 def build_inverter_request(payload):
     if not isinstance(payload, dict):
         raise InverterRelayError("INVALID_REQUEST", "요청 본문은 JSON 객체여야 합니다.", 400)
-    itype = str(payload.get("type") or "").strip().lower()
-    if itype not in INVERTER_TYPES:
-        raise InverterRelayError("INVALID_TYPE", "인버터 종류(type)는 kaco_wms 또는 sma_webbox 중 하나여야 합니다.", 400)
+    itype = normalize_inverter_type(payload.get("type"))
+    if not itype:
+        raise InverterRelayError(
+            "INVALID_TYPE",
+            "인버터 종류(type)는 kaco_wms, sma_webbox 또는 hyundaiChint 중 하나여야 합니다.",
+            400,
+        )
     host = clean_inverter_host(payload.get("host"))
-    port = clean_inverter_port(payload.get("port"), 81 if itype == "kaco_wms" else 80)
+    port = clean_inverter_port(payload.get("port"), inverter_default_port(itype))
     force_raw = payload.get("force")
     force = force_raw is True or str(force_raw).strip().lower() in ("1", "true", "yes", "on")
     req = {"type": itype, "host": host, "port": port}
-    if itype == "kaco_wms":
+    if itype == INVERTER_TYPE_KACO:
         command = _as_int(payload.get("command"), "command", "COMMAND_NOT_ALLOWED")
         if command not in KACO_ALLOWED_COMMANDS:
             raise InverterRelayError(
@@ -2626,7 +3266,7 @@ def build_inverter_request(payload):
             args = [group, year, month, day]
         req["command"] = command
         req["args"] = args
-    else:
+    elif itype == INVERTER_TYPE_SMA:
         proc = str(payload.get("proc") or "").strip()
         if proc not in SMA_ALLOWED_PROCS:
             raise InverterRelayError(
@@ -2642,6 +3282,10 @@ def build_inverter_request(payload):
         req["passwordMd5"] = password_md5
         if proc == "GetProcessData":
             req["params"] = sanitize_sma_process_params(payload.get("params"))
+    else:
+        # 현대/Chint (CPS 403X Modbus) — FC04 Read Input Registers 조회만 (명령·기능 코드 선택 불가)
+        req["unitId"] = clean_chint_unit_id(payload.get("unitId"))
+        req["modbusTransport"] = clean_chint_transport(payload.get("modbusTransport"))
     return req, force
 
 
@@ -2711,13 +3355,24 @@ def execute_inverter_query(req):
             "value": _xml_int(_xml_node_text(root, "iSumMonthStatisticsData")) / 10.0,
         }
 
-    proc = req["proc"]
-    password_md5 = req.get("passwordMd5", "")
-    if proc == "GetProcessData":
-        result = sma_process_data(host, port, addrs, password_md5, req.get("params") or {"devices": []})
-    else:
-        result = sma_call(host, port, addrs, proc, password_md5, None)
-    return {"ok": True, "type": "sma_webbox", "proc": proc, "result": result}
+    if req["type"] == INVERTER_TYPE_SMA:
+        proc = req["proc"]
+        password_md5 = req.get("passwordMd5", "")
+        if proc == "GetProcessData":
+            result = sma_process_data(host, port, addrs, password_md5, req.get("params") or {"devices": []})
+        else:
+            result = sma_call(host, port, addrs, proc, password_md5, None)
+        return {"ok": True, "type": "sma_webbox", "proc": proc, "result": result}
+
+    # 현대/Chint (CPS 403X Modbus): FC04 0x0000~0x0045 블록 읽기 (긴 블록 예외 시 32+38 자동 분할)
+    status = chint_read_status(addrs, port, req["unitId"], req["modbusTransport"])
+    return {
+        "ok": True,
+        "type": INVERTER_TYPE_CHINT,
+        "unitId": req["unitId"],
+        "modbusTransport": req["modbusTransport"],
+        "status": status,
+    }
 
 
 _INVERTER_CACHE = OrderedDict()  # cache_key -> (monotonic_time, response dict)
@@ -2826,25 +3481,60 @@ def sanitize_inverter_site(raw):
     if not _SITE_ID_RE.match(site_id):
         site_id = "site-" + secrets.token_hex(4)
     name = str(raw.get("name") or "").strip()[:60] or "발전소"
-    itype = str(raw.get("type") or "").strip().lower()
-    if itype not in INVERTER_TYPES:
+    itype = normalize_inverter_type(raw.get("type"))
+    if not itype:
         raise InverterRelayError(
             "INVALID_SITE",
-            "발전소 '%s'의 종류(type)는 kaco_wms 또는 sma_webbox 중 하나여야 합니다." % name,
+            "발전소 '%s'의 종류(type)는 kaco_wms, sma_webbox 또는 hyundaiChint 중 하나여야 합니다." % name,
             400,
         )
-    default_port = 81 if itype == "kaco_wms" else 80
+    default_port = inverter_default_port(itype)
     host_raw = str(raw.get("host") or "").strip()
     if not host_raw:
         raise InverterRelayError("INVALID_SITE", "발전소 '%s'의 호스트(DDNS 또는 공인 IP)를 입력해 주세요." % name, 400)
     host = clean_inverter_host(host_raw)
     port = clean_inverter_port(raw.get("port"), default_port)
     password = ""
-    if itype == "sma_webbox":
+    if itype == INVERTER_TYPE_SMA:
         password = str(raw.get("password") or "").strip()
         if len(password) > 128:
             raise InverterRelayError("INVALID_SITE", "발전소 '%s'의 WebBox 비밀번호가 너무 깁니다." % name, 400)
-    return {"id": site_id, "name": name, "type": itype, "host": host, "port": port, "password": password}
+    site = {"id": site_id, "name": name, "type": itype, "host": host, "port": port, "password": password}
+    if itype == INVERTER_TYPE_CHINT:
+        # 현대/Chint CPS Modbus 전용 필드: 모델 메모·Unit ID(1~247, 기본 1)·전송 방식(기본 rtuOverTcp)
+        model = str(raw.get("model") or "").strip()[:60]
+        unit_raw = raw.get("unitId")
+        if unit_raw is None or str(unit_raw).strip() == "":
+            unit_id = CHINT_DEFAULT_UNIT_ID
+        else:
+            if isinstance(unit_raw, bool):
+                unit_id = -1
+            else:
+                try:
+                    unit_id = int(str(unit_raw).strip())
+                except (TypeError, ValueError):
+                    unit_id = -1
+            if unit_id < CHINT_UNIT_ID_MIN or unit_id > CHINT_UNIT_ID_MAX:
+                raise InverterRelayError(
+                    "INVALID_SITE", "발전소 '%s'의 Unit ID(unitId)는 1~247 사이 숫자여야 합니다." % name, 400
+                )
+        transport_raw = str(raw.get("modbusTransport") or "").strip().lower()
+        if not transport_raw:
+            transport = CHINT_DEFAULT_TRANSPORT
+        elif transport_raw in ("rtuovertcp", "rtu_over_tcp", "rtu"):
+            transport = "rtuOverTcp"
+        elif transport_raw in ("modbustcp", "modbus_tcp", "mbap", "tcp"):
+            transport = "modbusTcp"
+        else:
+            raise InverterRelayError(
+                "INVALID_SITE",
+                "발전소 '%s'의 전송 방식(modbusTransport)은 rtuOverTcp 또는 modbusTcp 중 하나여야 합니다." % name,
+                400,
+            )
+        site["model"] = model
+        site["unitId"] = unit_id
+        site["modbusTransport"] = transport
+    return site
 
 
 def inverter_sites_list(token_id):
