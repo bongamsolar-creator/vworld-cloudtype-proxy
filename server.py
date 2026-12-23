@@ -87,6 +87,12 @@ VWorld 프록시 서버 (클라우드타입 Cloudtype 배포용)
   POST /api/inverter/query                                  인버터 조회 중계 (KACO WMS · SMA Sunny WebBox · 현대/Chint CPS Modbus, 이용 토큰 인증)
       · 조회 전용 화이트리스트, SSRF(사설·내부망 IP) 차단, 20초 메모리 캐시(force 시 우회)
       · hyundaiChint: Chint/CPS 403X Modbus FC04(Read Input Registers) 읽기 전용(쓰기 없음)
+  GET /api/market/smp-rec                                   KPX 육지 SMP 평균가 · REC 현물 평균가·종가·거래량 (시장 시세 중계)
+      · 별칭 /market/smp-rec · 1시간 메모리 캐시 · refresh=1 시 강제 갱신(최소 60초 간격)
+      · TOKEN_SECRET 설정 시 다른 보호 API 와 같이 이용 토큰(또는 계정 세션) 필요
+  GET /api/market/solar-hours?lat=..&lon=..                  NASA POWER 연평균 일사량 → 일발전시간(h/일) (일사량 중계)
+      · 별칭 /market/solar-hours · 0.1° 격자 24시간 메모리 캐시
+      · 일발전시간 = PSH(kWh/㎡·일) × 경사보정 1.15 × 성능비 PR 0.80
 
 그 밖의 경로는 404, GET 외 메서드는 405(OPTIONS 제외, /admin/issue·/admin/stats·/api/inverter/* POST 만 예외)로 응답한다.
 접속 현황은 서버 메모리에만 쌓이며(서버 재시작 시 초기화), 관리자 비밀번호를 확인한 응답에만 담는다.
@@ -133,6 +139,26 @@ KEPCO_UPSTREAM_PATH = "/openapi/v1/dispersedGeneration.do"
 KEPCO_PROXY_PATH = "/kepco/dispersedGeneration.do"
 UPSTREAM_TIMEOUT_SEC = 20
 MAX_UPSTREAM_BODY_BYTES = 16 * 1024 * 1024  # 16MB
+
+# 시장 시세·일사량 중계 (KPX SMP/REC 현물시장 · NASA POWER 일사량)
+# 로컬 테스트(tests/test_local.py)에서만 아래 URL 들을 가짜 서버 주소로 바꿔 끼운다.
+KPX_SMP_URL = "https://kpx.or.kr/smpInland.es?device=mbl&mid=a30301000000"
+KPX_REC_URL = "https://www.kpx.or.kr/recToday.es?device=mbl&mid=a30401000000"
+NASA_POWER_CLIMATOLOGY_URL = "https://power.larc.nasa.gov/api/temporal/climatology/point"
+MARKET_FETCH_TIMEOUT_SEC = 8
+MARKET_MAX_RESPONSE_BYTES = 1024 * 1024  # 1MB
+MARKET_SMP_REC_CACHE_TTL_SEC = 3600      # SMP·REC 시세 캐시 1시간
+MARKET_SOLAR_CACHE_TTL_SEC = 86400       # NASA 일사량 캐시 24시간(0.1° 격자)
+MARKET_MIN_REFRESH_INTERVAL_SEC = 60     # refresh=1 이어도 이 간격 안에는 캐시를 돌려준다
+MARKET_CACHE_MAX_ENTRIES = 256
+# 일발전시간(h/일) = NASA 연평균 수평면 일사량 PSH(kWh/㎡·일) × 경사보정 × 성능비(PR)
+# 경사보정 1.15: 대한민국 최적 고정경사(약 30~35°)에서 수평면 대비 연간 일사량 증가분
+MARKET_SOLAR_TILT_GAIN = 1.15
+MARKET_SOLAR_PR = 0.80
+MARKET_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/122.0 Safari/537.36"
+)
 
 DEFAULT_PORT = 8080
 DEFAULT_RATE_LIMIT_PER_MIN = 300
@@ -297,7 +323,7 @@ STATIC_MIME_TYPES = {
     ".pdf": "application/pdf",
 }
 # 기존 API 경로가 쓰는 첫 경로 조각. 이 아래 경로는 정적 파일로 넘기지 않고 기존처럼 404(또는 해당 응답)로 둔다.
-API_PATH_FIRST_SEGMENTS = frozenset({"req", "ned", "kepco", "admin", "token", "health", "api"})
+API_PATH_FIRST_SEGMENTS = frozenset({"req", "ned", "kepco", "admin", "token", "health", "api", "market"})
 
 CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
@@ -4177,6 +4203,337 @@ def inverter_sites_save(token_id, raw_sites):
 
 
 # ---------------------------------------------------------------------------
+# 시장 시세·일사량 중계 (한국전력거래소 SMP·REC 현물시장 · NASA POWER 일사량)
+#
+#  · GET /api/market/smp-rec     KPX 육지 SMP 평균가(원/kWh) + REC 현물 평균가·종가·거래량(원/REC)
+#  · GET /api/market/solar-hours NASA POWER 연평균 수평면 일사량 → 일발전시간(h/일)
+#  · 둘 다 표준 라이브러리 urllib 만으로 외부 공개 페이지를 읽고 서버 메모리에 캐시한다
+#    (SMP·REC 1시간, NASA 24시간·위경도 0.1° 격자). 인증키 같은 비밀값은 쓰지 않는다.
+#  · TOKEN_SECRET 이 설정되어 있으면 다른 보호 API 와 똑같이 이용 토큰(또는 시공사
+#    계정 세션)을 확인한다. 관리자 비밀번호는 필요 없다.
+#  · 외부 사이트가 응답하지 않을 때 이전 캐시가 있으면 그 값(stale=true)을 돌려주고,
+#    캐시도 없으면 502 {ok:false, error:"KPX_UNAVAILABLE"|"NASA_UNAVAILABLE"} 로 안내한다.
+# ---------------------------------------------------------------------------
+
+MARKET_SMP_REC_PATH = "/api/market/smp-rec"
+MARKET_SOLAR_HOURS_PATH = "/api/market/solar-hours"
+MARKET_SMP_REC_PATHS = frozenset({MARKET_SMP_REC_PATH, "/market/smp-rec"})
+MARKET_SOLAR_HOURS_PATHS = frozenset({MARKET_SOLAR_HOURS_PATH, "/market/solar-hours"})
+NASA_SOLAR_MONTH_KEYS = (
+    "JAN", "FEB", "MAR", "APR", "MAY", "JUN",
+    "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+)
+
+
+class MarketDataError(Exception):
+    """KPX·NASA 공개 자료 조회·해석 실패."""
+
+
+_MARKET_CACHE = OrderedDict()  # cache_key -> {"stored": monotonic, "value": dict}
+_MARKET_CACHE_LOCK = threading.Lock()
+
+
+def reset_market_cache():
+    """시장 시세·일사량 캐시를 비운다(테스트·재기동용)."""
+    with _MARKET_CACHE_LOCK:
+        _MARKET_CACHE.clear()
+
+
+def _market_cache_read(key):
+    """캐시 값과 저장 후 경과 시간(초)을 돌려준다. 없으면 None."""
+    with _MARKET_CACHE_LOCK:
+        entry = _MARKET_CACHE.get(key)
+        if entry is None:
+            return None
+        _MARKET_CACHE.move_to_end(key)
+        return dict(entry["value"]), time.monotonic() - float(entry["stored"])
+
+
+def _market_cache_write(key, value):
+    with _MARKET_CACHE_LOCK:
+        _MARKET_CACHE[key] = {"stored": time.monotonic(), "value": dict(value)}
+        _MARKET_CACHE.move_to_end(key)
+        while len(_MARKET_CACHE) > MARKET_CACHE_MAX_ENTRIES:
+            _MARKET_CACHE.popitem(last=False)
+
+
+def _market_fetch_text(url):
+    """외부 공개 페이지를 읽어 문자열로 돌려준다(8초 타임아웃 · 최대 1MB)."""
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": MARKET_USER_AGENT,
+            "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
+            "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.5",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=MARKET_FETCH_TIMEOUT_SEC) as response:
+            raw = response.read(MARKET_MAX_RESPONSE_BYTES + 1)
+            charset = ""
+            try:
+                charset = (response.headers.get_content_charset() or "").strip()
+            except Exception:  # noqa: BLE001 - 헤더가 없는 응답도 있다
+                charset = ""
+    except urllib.error.HTTPError as exc:
+        raise MarketDataError("HTTP %d" % int(exc.code)) from None
+    except (urllib.error.URLError, socket.timeout, TimeoutError, OSError, ValueError) as exc:
+        raise MarketDataError(_error_text(exc)) from None
+    if len(raw) > MARKET_MAX_RESPONSE_BYTES:
+        raise MarketDataError("응답이 너무 큽니다.")
+    if charset:
+        return raw.decode(charset, errors="replace")
+    for encoding in ("utf-8", "cp949"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _market_number(raw):
+    """HTML 조각·문자열에서 첫 숫자를 꺼낸다(쉼표 제거 · 정수면 int)."""
+    text = re.sub(r"<[^>]+>", " ", str(raw or "")).replace(",", "")
+    match = re.search(r"-?\d+(?:\.\d+)?", text)
+    if not match:
+        return None
+    value = float(match.group(0))
+    return int(value) if value.is_integer() else value
+
+
+def _market_iso_date(raw):
+    """'2026.12.23 (수)' 같은 거래일 표기 → '2026-12-23'."""
+    match = re.search(r"(\d{4})\.(\d{1,2})\.(\d{1,2})", str(raw or ""))
+    if not match:
+        return ""
+    return "%04d-%02d-%02d" % (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def _market_cell_text(raw):
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", str(raw or ""))).strip()
+
+
+def parse_kpx_smp(html):
+    """KPX 육지 SMP 페이지 HTML → {price: 평균, max, min, date}.
+
+    페이지 첫 표의 '<th>거래일</th> ... <th>최대</th> ... <th>최소</th> ... <th>평균</th>'
+    한 행에서 거래일과 가중평균 SMP(원/kWh)를 읽는다.
+    """
+    text = str(html or "")
+    row = ""
+    for match in re.finditer(r"<tr\b[^>]*>(.*?)</tr>", text, re.S):
+        candidate = match.group(1)
+        if (
+            re.search(r"<th[^>]*>\s*거래일\s*</th>", candidate)
+            and re.search(r"<th[^>]*>\s*평균\s*</th>", candidate)
+        ):
+            row = candidate
+            break
+    if not row:
+        raise MarketDataError("KPX SMP 표에서 거래일·평균 행을 찾지 못했습니다.")
+
+    def cell(label):
+        found = re.search(
+            r"<th[^>]*>\s*%s\s*</th>\s*<td[^>]*>(.*?)</td>" % label, row, re.S
+        )
+        return found.group(1) if found else ""
+
+    price = _market_number(cell("평균"))
+    date_text = cell("거래일")
+    date = _market_iso_date(date_text)
+    if price is None or not date:
+        raise MarketDataError("KPX SMP 평균가·거래일을 읽지 못했습니다.")
+    return {
+        "price": price,
+        "max": _market_number(cell("최대")),
+        "min": _market_number(cell("최소")),
+        "date": date,
+        "dateText": _market_cell_text(date_text),
+        "unit": "원/kWh",
+        "source": "한국전력거래소 육지 SMP",
+    }
+
+
+def parse_kpx_rec(html):
+    """KPX 오늘의 REC 페이지 HTML → {price: 평균가, close, high, low, volume, date}."""
+    text = str(html or "")
+
+    def cell(label):
+        found = re.search(
+            r"<th[^>]*>\s*%s\s*</th>\s*<td[^>]*>(.*?)</td>" % label, text, re.S
+        )
+        return found.group(1) if found else ""
+
+    price = _market_number(cell("평균가"))
+    date_text = cell("거래일")
+    date = _market_iso_date(date_text)
+    if price is None or not date:
+        raise MarketDataError("KPX REC 평균가·거래일을 읽지 못했습니다.")
+    return {
+        "price": price,
+        "close": _market_number(cell("종가")),
+        "high": _market_number(cell("최고가")),
+        "low": _market_number(cell("최저가")),
+        "volume": _market_number(cell("거래량")),
+        "date": date,
+        "dateText": _market_cell_text(date_text),
+        "unit": "원/REC",
+        "source": "한국전력거래소 REC 현물시장",
+    }
+
+
+def parse_nasa_solar(payload):
+    """NASA POWER climatology JSON → {psh, dailyHours, monthly}.
+
+    ALLSKY_SFC_SW_DWN ANN = 연평균 수평면 일사량(kWh/㎡·일) = PSH(peak sun hours).
+    일발전시간(h/일) = PSH × 경사보정(1.15) × 성능비 PR(0.80).
+    """
+    if isinstance(payload, (bytes, bytearray)):
+        payload = payload.decode("utf-8", errors="replace")
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            raise MarketDataError("NASA POWER 응답이 JSON 이 아닙니다.") from None
+    try:
+        param = payload["properties"]["parameter"]["ALLSKY_SFC_SW_DWN"]
+    except (TypeError, KeyError):
+        raise MarketDataError(
+            "NASA POWER 응답에서 일사량(ALLSKY_SFC_SW_DWN)을 찾지 못했습니다."
+        ) from None
+    if not isinstance(param, dict):
+        raise MarketDataError("NASA POWER 일사량 값 형식이 올바르지 않습니다.")
+    psh = param.get("ANN")
+    if isinstance(psh, bool) or not isinstance(psh, (int, float)) or psh <= 0:
+        raise MarketDataError("NASA POWER 연평균 일사량(ANN) 값이 없습니다.")
+    monthly = {}
+    for key in NASA_SOLAR_MONTH_KEYS:
+        value = param.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            monthly[key] = round(float(value), 3)
+    return {
+        "psh": round(float(psh), 4),
+        "dailyHours": round(float(psh) * MARKET_SOLAR_TILT_GAIN * MARKET_SOLAR_PR, 2),
+        "monthly": monthly,
+    }
+
+
+def get_market_smp_rec(force=False):
+    """KPX SMP·REC 시세를 (HTTP 상태, 응답 dict)로 돌려준다.
+
+    캐시가 1시간 이내면 그대로 쓰고, refresh(force)가 와도 최소 60초 간격으로만 다시 읽는다.
+    한쪽만 실패하면 그쪽은 캐시(stale) 또는 생략하고, 둘 다 없을 때만 502.
+    """
+    items = (
+        ("smp", "market:smp", KPX_SMP_URL, parse_kpx_smp),
+        ("rec", "market:rec", KPX_REC_URL, parse_kpx_rec),
+    )
+    result = {}
+    errors = {}
+    stale_any = False
+    for name, cache_key, url, parser in items:
+        cached = _market_cache_read(cache_key)
+        fresh = cached is not None and cached[1] <= MARKET_SMP_REC_CACHE_TTL_SEC
+        may_force = force and (cached is None or cached[1] >= MARKET_MIN_REFRESH_INTERVAL_SEC)
+        if fresh and not may_force:
+            value = dict(cached[0])
+            value["cached"] = True
+            value["stale"] = False
+            result[name] = value
+            continue
+        try:
+            parsed = parser(_market_fetch_text(url))
+            parsed["fetchedAt"] = now_kst().isoformat(timespec="seconds")
+            _market_cache_write(cache_key, parsed)
+            value = dict(parsed)
+            value["cached"] = False
+            value["stale"] = False
+            result[name] = value
+        except MarketDataError as exc:
+            if cached is not None:
+                value = dict(cached[0])
+                value["cached"] = True
+                value["stale"] = True
+                stale_any = True
+                result[name] = value
+            else:
+                errors[name] = _error_text(exc)
+    if not result:
+        return 502, {
+            "ok": False,
+            "error": "KPX_UNAVAILABLE",
+            "message": "전력거래소 SMP·REC 시세를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.",
+            "errors": errors,
+        }
+    payload = {
+        "ok": True,
+        "smp": result.get("smp"),
+        "rec": result.get("rec"),
+        "fetchedAt": now_kst().isoformat(timespec="seconds"),
+        "stale": stale_any,
+    }
+    if errors:
+        payload["errors"] = errors
+    return 200, payload
+
+
+def get_market_solar_hours(lat, lon, force=False):
+    """NASA POWER 연평균 일사량으로 일발전시간(h/일)을 (HTTP 상태, 응답 dict)로 돌려준다."""
+    grid_lat = round(float(lat), 1) + 0.0
+    grid_lon = round(float(lon), 1) + 0.0
+    cache_key = "market:solar:%.1f:%.1f" % (grid_lat, grid_lon)
+    cached = _market_cache_read(cache_key)
+    fresh = cached is not None and cached[1] <= MARKET_SOLAR_CACHE_TTL_SEC
+    may_force = force and (cached is None or cached[1] >= MARKET_MIN_REFRESH_INTERVAL_SEC)
+    if fresh and not may_force:
+        value = dict(cached[0])
+        value["cached"] = True
+        value["stale"] = False
+        return 200, value
+    url = "%s?parameters=ALLSKY_SFC_SW_DWN&community=RE&longitude=%s&latitude=%s&format=JSON" % (
+        NASA_POWER_CLIMATOLOGY_URL,
+        "%.4f" % float(lon),
+        "%.4f" % float(lat),
+    )
+    try:
+        parsed = parse_nasa_solar(_market_fetch_text(url))
+    except MarketDataError:
+        if cached is not None:
+            value = dict(cached[0])
+            value["cached"] = True
+            value["stale"] = True
+            return 200, value
+        return 502, {
+            "ok": False,
+            "error": "NASA_UNAVAILABLE",
+            "message": "NASA POWER 일사량을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.",
+        }
+    payload = {
+        "ok": True,
+        "dailyHours": parsed["dailyHours"],
+        "psh": parsed["psh"],
+        "pr": MARKET_SOLAR_PR,
+        "tiltGain": MARKET_SOLAR_TILT_GAIN,
+        "formula": (
+            "일발전시간(h/일) = NASA POWER 연평균 수평면 일사량 PSH(kWh/㎡·일) "
+            "× 경사보정 %.2f(최적 고정경사 약 30~35°) × 성능비 PR %.2f"
+            % (MARKET_SOLAR_TILT_GAIN, MARKET_SOLAR_PR)
+        ),
+        "monthly": parsed["monthly"],
+        "lat": float(lat),
+        "lon": float(lon),
+        "gridLat": grid_lat,
+        "gridLon": grid_lon,
+        "source": "NASA POWER Climatology (2001-2025, ALLSKY_SFC_SW_DWN ANN)",
+        "fetchedAt": now_kst().isoformat(timespec="seconds"),
+        "cached": False,
+        "stale": False,
+    }
+    _market_cache_write(cache_key, payload)
+    return 200, payload
+
+
+# ---------------------------------------------------------------------------
 # HTTP 핸들러
 # ---------------------------------------------------------------------------
 
@@ -4462,6 +4819,48 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
         # 2-1c) 인버터 조회는 POST 전용이다.
         if pathname == INVERTER_QUERY_PATH:
             return self._method_not_allowed(self._allow_methods(pathname))
+
+        # 2-1d) 시장 시세 중계 (KPX 육지 SMP · REC 현물시장, 이용 토큰 인증)
+        if pathname in MARKET_SMP_REC_PATHS:
+            denied = self._token_denied(parts.query)
+            if denied is not None:
+                return denied
+            market_params = dict(parse_qsl(parts.query, keep_blank_values=True))
+            market_force = str(market_params.get("refresh", "")).strip().lower() in ("1", "true", "yes")
+            status, payload = get_market_smp_rec(force=market_force)
+            self._record_access(pathname, status, token=request_token)
+            return self._send_json(payload, status)
+
+        # 2-1e) NASA POWER 일사량 → 일발전시간 중계 (이용 토큰 인증)
+        if pathname in MARKET_SOLAR_HOURS_PATHS:
+            denied = self._token_denied(parts.query)
+            if denied is not None:
+                return denied
+            market_params = dict(parse_qsl(parts.query, keep_blank_values=True))
+            try:
+                solar_lat = float(str(market_params.get("lat", "")).strip())
+                solar_lon = float(str(market_params.get("lon", "")).strip())
+            except ValueError:
+                solar_lat = solar_lon = None
+            if (
+                solar_lat is None
+                or solar_lon is None
+                or not (-90.0 <= solar_lat <= 90.0)
+                or not (-180.0 <= solar_lon <= 180.0)
+            ):
+                self._record_access(pathname, 400, token=request_token)
+                return self._send_json(
+                    {
+                        "ok": False,
+                        "error": "INVALID_COORDINATES",
+                        "message": "lat·lon 좌표(위도 -90~90, 경도 -180~180)를 숫자로 입력해주세요.",
+                    },
+                    400,
+                )
+            solar_force = str(market_params.get("refresh", "")).strip().lower() in ("1", "true", "yes")
+            status, payload = get_market_solar_hours(solar_lat, solar_lon, force=solar_force)
+            self._record_access(pathname, status, token=request_token)
+            return self._send_json(payload, status)
 
         # 2-2) 관리자 발급 페이지 (ADMIN_PASSWORD 미설정 시 404)
         if pathname == ADMIN_PAGE_PATH:
