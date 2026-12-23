@@ -25,6 +25,11 @@ VWorld 프록시 서버 (클라우드타입 Cloudtype 배포용)
   ADMIN_PASSWORD       (선택) /admin 발급 페이지와 POST /admin/issue, POST /admin/stats 접근용
                        관리자 비밀번호. 비어 있으면 /admin 은 404 로 비활성화된다.
                        코드·로그·응답에 원문이 남지 않는다.
+  SUPABASE_URL         (선택) Supabase 프로젝트 주소(예: https://xxxx.supabase.co).
+  SUPABASE_SERVICE_ROLE_KEY (선택) Supabase 서비스 역할 키(service_role JWT 또는 sb_secret_...).
+                       두 값이 모두 있으면 시공사 계정(accounts)과 발전소 목록(inverter_sites)을
+                       Supabase REST(PostgREST)에 영구 저장한다. 비어 있으면 기존 data/*.json
+                       파일에 저장한다. 키·URL 원문은 코드·로그·응답에 남지 않는다.
   REVOKED_TOKENS       (선택) 쉼표 구분 목록. 토큰 전체 또는 토큰 ID(6자)를 적으면 만료 전이라도
                        즉시 차단(403 TOKEN_REVOKED)한다.
   INVERTER_DATA_DIR    (선택) 신청 발전소 목록(inverter_sites.json)과 시공사 계정(accounts.json)을
@@ -64,6 +69,8 @@ VWorld 프록시 서버 (클라우드타입 Cloudtype 배포용)
   POST /admin/accounts/create                               시공사 계정 생성(관리자 비밀번호 필요)
   POST /admin/accounts/update                               시공사 계정 수정·토큰 연결·비번·활성(관리자 비밀번호 필요)
   POST /admin/accounts/delete                               시공사 계정 삭제(관리자 비밀번호 필요)
+  POST /api/auth/register                                   자체 회원가입(관리자 토큰 발급 대기 계정 생성 · 자동 체험 토큰 없음)
+                                                            별칭: /api/account/register, /account/register
   POST /api/auth/login                                      시공사 계정 로그인(계정 세션 토큰 발급)
   GET  /api/auth/me                                         로그인한 시공사 계정·연결 토큰 상태
   POST /api/auth/redeem-token                               로그인한 계정에 이용 토큰 등록/충전
@@ -102,6 +109,8 @@ import stat
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import xml.etree.ElementTree as ET
 from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
@@ -154,7 +163,11 @@ ADMIN_POST_PATHS = frozenset({ADMIN_ISSUE_PATH, ADMIN_STATS_PATH}) | ADMIN_ACCOU
 AUTH_LOGIN_PATH = "/api/auth/login"
 AUTH_ME_PATH = "/api/auth/me"
 AUTH_REDEEM_PATH = "/api/auth/redeem-token"
-AUTH_POST_PATHS = frozenset({AUTH_LOGIN_PATH, AUTH_REDEEM_PATH})
+# 자체 회원가입 — 주 경로는 로그인과 같은 /api/auth/register, 별칭 경로도 받는다.
+AUTH_REGISTER_PATH = "/api/auth/register"
+AUTH_REGISTER_ALIAS_PATHS = frozenset({"/api/account/register", "/account/register"})
+AUTH_REGISTER_PATHS = frozenset({AUTH_REGISTER_PATH}) | AUTH_REGISTER_ALIAS_PATHS
+AUTH_POST_PATHS = frozenset({AUTH_LOGIN_PATH, AUTH_REDEEM_PATH}) | AUTH_REGISTER_PATHS
 ACCOUNT_SESSION_PREFIX = "acct_"
 ACCOUNT_SESSION_SIG_LENGTH = 32
 ACCOUNT_SESSION_DAYS = 30
@@ -167,6 +180,13 @@ ACCOUNT_PASSWORD_HASH_PREFIX = "pbkdf2_sha256"
 ACCOUNT_MIN_PASSWORD_LENGTH = 4
 ACCOUNT_MAX_PASSWORD_LENGTH = 128
 ACCOUNT_MAX_DISPLAY_NAME_LENGTH = 60
+# 자체 회원가입 규칙(로그인 계정 생성보다 비밀번호를 더 엄격하게)
+ACCOUNT_SIGNUP_MIN_PASSWORD_LENGTH = 6
+ACCOUNT_MAX_EMAIL_LENGTH = 254
+ACCOUNT_MAX_PHONE_LENGTH = 30
+ACCOUNT_EMAIL_RE = re.compile(r"^[a-z0-9._%+\-]+@[a-z0-9\-]+(?:\.[a-z0-9\-]+)+$")
+REGISTER_RATE_LIMIT_MAX = 10
+REGISTER_RATE_WINDOW_SEC = 600
 ACCOUNT_ERROR_MESSAGES = {
     "ACCOUNT_SESSION_REQUIRED": "시공사 계정 로그인이 필요합니다. 시공사 로그인으로 다시 로그인해주세요.",
     "ACCOUNT_SESSION_INVALID": "로그인 정보가 올바르지 않습니다. 다시 로그인해주세요.",
@@ -176,6 +196,12 @@ ACCOUNT_ERROR_MESSAGES = {
     "ACCOUNT_TOKEN_REQUIRED": "계정에 연결된 이용 토큰이 없습니다. 이용 토큰을 등록해주세요.",
     "ACCOUNT_TOKEN_EXPIRED": "계정에 연결된 이용 토큰이 만료되었습니다. 새 이용 토큰을 충전해주세요.",
     "ACCOUNT_TOKEN_INVALID": "계정에 연결된 이용 토큰이 유효하지 않습니다. 새 이용 토큰을 충전해주세요.",
+    "INVALID_DISPLAY_NAME": "업체명(또는 담당자명)을 입력해주세요.",
+    "INVALID_EMAIL": "이메일 형식이 올바르지 않습니다.",
+    "INVALID_PHONE": "연락처는 %d자 이하로 입력해주세요." % ACCOUNT_MAX_PHONE_LENGTH,
+    "TERMS_NOT_AGREED": "이용약관 및 개인정보 수집·이용에 동의해주세요.",
+    "EMAIL_EXISTS": "이미 가입된 이메일입니다.",
+    "STORAGE_ERROR": "저장소에 연결하지 못했습니다. 잠시 후 다시 시도해주세요.",
 }
 ACCOUNT_TOKEN_STATUS_LABELS = {
     "valid": "유효",
@@ -197,6 +223,10 @@ TOKEN_ERROR_MESSAGES = {
 }
 MAX_ADMIN_BODY_BYTES = 16 * 1024
 MAX_TOKEN_DAYS = 3650
+
+# Supabase REST(PostgREST) 영구 저장 — 표준 라이브러리 urllib만 쓴다.
+SUPABASE_TIMEOUT_SEC = 8
+SUPABASE_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 # 접속 현황 통계(메모리 전용) 보관 상한
 RECENT_ACTIVITY_MAX = 30      # 최근 활동 로그 보관 건수
@@ -314,6 +344,19 @@ def get_admin_password():
     return str(os.environ.get("ADMIN_PASSWORD", "")).strip()
 
 
+def get_supabase_url():
+    return str(os.environ.get("SUPABASE_URL", "")).strip().rstrip("/")
+
+
+def get_supabase_service_key():
+    return str(os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")).strip()
+
+
+def supabase_configured():
+    """SUPABASE_URL 과 SUPABASE_SERVICE_ROLE_KEY 가 모두 있으면 Supabase 저장소를 쓴다."""
+    return bool(get_supabase_url() and get_supabase_service_key())
+
+
 def get_revoked_tokens():
     raw = str(os.environ.get("REVOKED_TOKENS", ""))
     return [part.strip() for part in raw.split(",") if part.strip()]
@@ -413,6 +456,7 @@ def _resolve_inside(base, target):
 
 def health_payload():
     """동작 확인 응답(비밀값은 넣지 않는다)."""
+    supa = supabase_configured()
     return {
         "ok": True,
         "service": "vworld-proxy",
@@ -421,6 +465,8 @@ def health_payload():
         "tokenRequired": bool(get_token_secret()),
         "adminConfigured": bool(get_admin_password()),
         "webConfigured": bool(find_web_dir()),
+        "storage": "supabase" if supa else "file",
+        "supabaseConfigured": supa,
     }
 
 
@@ -572,6 +618,44 @@ class RateLimiter:
 RATE_LIMITER = RateLimiter()
 
 
+class RegisterRateLimiter:
+    """회원가입 시도 IP별 제한(기본 10분에 10회). 프로세스 메모리에서만 센다."""
+
+    def __init__(self, max_attempts=REGISTER_RATE_LIMIT_MAX, window_sec=REGISTER_RATE_WINDOW_SEC):
+        self._lock = threading.Lock()
+        self._attempts = {}  # ip -> deque[monotonic]
+        self.max_attempts = max_attempts
+        self.window_sec = window_sec
+
+    def allow(self, ip):
+        """(허용 여부, 남은 대기 초)."""
+        now = time.monotonic()
+        cutoff = now - self.window_sec
+        key = str(ip or "unknown")
+        with self._lock:
+            bucket = self._attempts.get(key)
+            if bucket is None:
+                bucket = deque()
+                self._attempts[key] = bucket
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= self.max_attempts:
+                retry_after = max(1, int(bucket[0] + self.window_sec - now) + 1)
+                return False, retry_after
+            bucket.append(now)
+            if len(self._attempts) > 2000:
+                for stale in [addr for addr, entries in self._attempts.items() if not entries or entries[-1] <= cutoff]:
+                    self._attempts.pop(stale, None)
+            return True, 0
+
+    def reset(self):
+        with self._lock:
+            self._attempts.clear()
+
+
+REGISTER_RATE_LIMITER = RegisterRateLimiter()
+
+
 # ---------------------------------------------------------------------------
 # 이용 토큰 (DB 없는 HMAC-SHA256 서명 토큰)
 #   AIN-{YYYYMMDD}-{ID}-{SIG}
@@ -694,7 +778,279 @@ def extract_request_token(headers, raw_query):
 
 
 # ---------------------------------------------------------------------------
-# 시공사 계정 (2단계) — data/accounts.json + 서명 세션 토큰 acct_<b64>.<sig>
+# Supabase REST(PostgREST) 영구 저장 도우미 — 표준 라이브러리 urllib만 사용
+#
+#  · SUPABASE_URL 과 SUPABASE_SERVICE_ROLE_KEY 가 모두 있을 때만 쓰고, 없으면 기존
+#    data/accounts.json · data/inverter_sites.json 파일 저장으로 그대로 동작한다.
+#  · 키는 apikey 헤더로 보내고, 예전 service_role JWT(점 2개)일 때만 Authorization: Bearer
+#    헤더도 함께 보낸다. 새 sb_secret_... 키는 apikey 헤더만으로 인증된다.
+#  · 키·URL 원문은 로그·응답 어디에도 남기지 않는다(오류 로그에서도 가린다).
+# ---------------------------------------------------------------------------
+
+class SupabaseError(Exception):
+    """Supabase REST 요청 실패(호출부에서 한국어 AccountError 등으로 바꾼다)."""
+
+    def __init__(self, message, status=None, code=None):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+        self.code = code
+
+
+def _supabase_log_failure(action, exc):
+    safe_log(
+        "supabase %s failed: %s" % (action, _error_text(exc)),
+        get_supabase_service_key(),
+        get_supabase_url(),
+        get_token_secret(),
+        get_admin_password(),
+        get_key(),
+        get_kepco_key(),
+    )
+
+
+def _supabase_base_url():
+    base = get_supabase_url()
+    parsed = urlsplit(base)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise SupabaseError("SUPABASE_URL 형식이 올바르지 않습니다.")
+    return base
+
+
+def _supabase_headers(key, extra=None):
+    headers = {
+        "apikey": key,
+        "Accept": "application/json",
+    }
+    # 예전 service_role JWT(header.payload.signature)는 Authorization 헤더도 필요하다.
+    # 새 sb_secret_... 키는 apikey 헤더만으로 인증된다.
+    if key.count(".") == 2:
+        headers["Authorization"] = "Bearer " + key
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+def supabase_rest_request(method, table, query=None, body=None, prefer=None, timeout=SUPABASE_TIMEOUT_SEC):
+    """PostgREST 요청. 성공하면 (status, parsed_json_or_None), 실패하면 SupabaseError.
+
+    method: GET/POST/PATCH/DELETE, table: 'accounts' | 'inverter_sites'
+    query: 이미 인코딩한 필터 문자열(예: 'username=eq.abc&select=*')
+    body: JSON 으로 직렬화할 값, prefer: Prefer 헤더(예: 'return=representation')
+    """
+    if not supabase_configured():
+        raise SupabaseError("Supabase 환경변수가 설정되지 않았습니다.")
+    key = get_supabase_service_key()
+    url = "%s/rest/v1/%s" % (_supabase_base_url(), table)
+    if query:
+        url += "?" + query
+    extra = {"Content-Type": "application/json"}
+    if prefer:
+        extra["Prefer"] = prefer
+    data = None
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    request = urllib.request.Request(url, data=data, method=method, headers=_supabase_headers(key, extra))
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            status = int(getattr(response, "status", None) or getattr(response, "code", 200) or 200)
+            raw = response.read(SUPABASE_MAX_RESPONSE_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        status = int(exc.code)
+        detail = ""
+        try:
+            raw_error = exc.read(2048)
+            detail = raw_error.decode("utf-8", errors="replace") if raw_error else ""
+        except Exception:  # noqa: BLE001
+            detail = ""
+        pg_code = ""
+        if detail:
+            try:
+                parsed = json.loads(detail)
+                if isinstance(parsed, dict):
+                    pg_code = str(parsed.get("code") or parsed.get("message") or "")
+            except ValueError:
+                pg_code = detail[:200]
+        raise SupabaseError(
+            "HTTP %d%s" % (status, (" (%s)" % pg_code) if pg_code else ""),
+            status=status,
+            code=pg_code,
+        ) from None
+    except urllib.error.URLError as exc:
+        raise SupabaseError("연결 실패: %s" % _error_text(exc.reason)) from None
+    except (socket.timeout, TimeoutError, OSError, ValueError) as exc:
+        raise SupabaseError("요청 오류: %s" % _error_text(exc)) from None
+    if len(raw) > SUPABASE_MAX_RESPONSE_BYTES:
+        raise SupabaseError("응답이 너무 큽니다.")
+    if not raw:
+        return status, None
+    try:
+        return status, json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise SupabaseError("응답 JSON 해석 실패: %s" % _error_text(exc)) from None
+
+
+def _supabase_eq(value):
+    """PostgREST 필터 값 인코딩(eq.<value>)."""
+    return "eq." + quote(str(value), safe="")
+
+
+def _account_time_text(value):
+    """Supabase timestamptz 문자열을 기존 파일 저장 형식(KST 'YYYY-MM-DD HH:MM:SS')으로 바꾼다."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(KST).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _account_iso_text(value):
+    """계정 시각 문자열을 Postgres timestamptz에 넣을 ISO 8601(+09:00) 문자열로 바꾼다."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S.%f"):
+        try:
+            naive = datetime.strptime(text, fmt)
+            return naive.replace(tzinfo=KST).isoformat(timespec="seconds")
+        except ValueError:
+            continue
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=KST)
+    return parsed.isoformat(timespec="seconds")
+
+
+def _account_from_row(row):
+    """Postgres accounts 행(snake_case) → 기존 Python 계정 dict(camelCase)."""
+    if not isinstance(row, dict):
+        return None
+    return {
+        "username": normalize_account_username(row.get("username")),
+        "displayName": str(row.get("display_name") or ""),
+        "passwordHash": str(row.get("password_hash") or ""),
+        "active": bool(row.get("active", True)),
+        "token": row.get("token") or None,
+        "email": row.get("email") or None,
+        "phone": row.get("phone") or None,
+        "agreedTermsAt": _account_time_text(row.get("agreed_terms_at")),
+        "trialUsed": bool(row.get("trial_used", False)),
+        "createdAt": _account_time_text(row.get("created_at")),
+        "updatedAt": _account_time_text(row.get("updated_at")),
+        "lastLoginAt": _account_time_text(row.get("last_login_at")),
+    }
+
+
+_ACCOUNT_CHANGE_COLUMNS = {
+    "passwordHash": "password_hash",
+    "displayName": "display_name",
+    "active": "active",
+    "token": "token",
+    "email": "email",
+    "phone": "phone",
+    "agreedTermsAt": "agreed_terms_at",
+    "trialUsed": "trial_used",
+    "lastLoginAt": "last_login_at",
+    "updatedAt": "updated_at",
+}
+
+
+def _account_row_from_changes(changes):
+    row = {}
+    for field, value in changes.items():
+        column = _ACCOUNT_CHANGE_COLUMNS.get(field)
+        if not column:
+            continue
+        if column in ("agreed_terms_at", "last_login_at", "updated_at"):
+            row[column] = _account_iso_text(value)
+        elif column == "token":
+            row[column] = value or None
+        else:
+            row[column] = value
+    return row
+
+
+def _account_insert_row(account):
+    return {
+        "username": normalize_account_username(account.get("username")),
+        "display_name": str(account.get("displayName") or ""),
+        "password_hash": str(account.get("passwordHash") or ""),
+        "active": bool(account.get("active", True)),
+        "token": account.get("token") or None,
+        "email": account.get("email") or None,
+        "phone": account.get("phone") or None,
+        "agreed_terms_at": _account_iso_text(account.get("agreedTermsAt")),
+        "trial_used": bool(account.get("trialUsed", False)),
+        "created_at": _account_iso_text(account.get("createdAt")),
+        "updated_at": _account_iso_text(account.get("updatedAt")),
+        "last_login_at": _account_iso_text(account.get("lastLoginAt")),
+    }
+
+
+def _supabase_account_get(username):
+    query = "username=%s&select=*&limit=1" % _supabase_eq(username)
+    _status, data = supabase_rest_request("GET", "accounts", query=query)
+    if isinstance(data, list) and data:
+        return _account_from_row(data[0])
+    return None
+
+
+def _supabase_account_find_by_email(email):
+    query = "email=%s&select=username&limit=1" % _supabase_eq(email)
+    _status, data = supabase_rest_request("GET", "accounts", query=query)
+    return bool(isinstance(data, list) and data)
+
+
+def _supabase_accounts_all():
+    query = "select=*&order=created_at.asc,username.asc"
+    _status, data = supabase_rest_request("GET", "accounts", query=query)
+    if not isinstance(data, list):
+        return []
+    return [item for item in (_account_from_row(row) for row in data) if item]
+
+
+def _supabase_account_insert(account):
+    row = _account_insert_row(account)
+    _status, data = supabase_rest_request(
+        "POST", "accounts", body=row, prefer="return=representation"
+    )
+    if isinstance(data, list) and data:
+        saved = _account_from_row(data[0])
+        if saved:
+            return saved
+    return dict(account)
+
+
+def _supabase_account_update(username, changes):
+    row = _account_row_from_changes(changes)
+    query = "username=%s" % _supabase_eq(username)
+    _status, data = supabase_rest_request(
+        "PATCH", "accounts", query=query, body=row, prefer="return=representation"
+    )
+    if isinstance(data, list) and data:
+        return _account_from_row(data[0])
+    return None
+
+
+def _supabase_account_delete(username):
+    query = "username=%s" % _supabase_eq(username)
+    supabase_rest_request("DELETE", "accounts", query=query)
+
+
+# ---------------------------------------------------------------------------
+# 시공사 계정 (2단계) — Supabase(accounts) 또는 data/accounts.json + 서명 세션 토큰 acct_<b64>.<sig>
 #
 #  · 계정 로그인 성공 시 TOKEN_SECRET 으로 서명한 세션 토큰(기본 30일)을 발급한다.
 #  · 일반 이용 토큰 자리에 acct_ 세션 토큰이 오면 계정 서명·만료·활성 여부를 확인한 뒤
@@ -782,11 +1138,52 @@ def _accounts_store_save(store):
     os.replace(tmp, path)
 
 
+def _account_insert_record(account):
+    """계정 레코드를 저장소(Supabase 또는 파일)에 추가한다. 같은 아이디·이메일이 있으면 409."""
+    username = normalize_account_username(account.get("username"))
+    email = normalize_account_username(account.get("email")) if account.get("email") else None
+    if supabase_configured():
+        try:
+            with _ACCOUNTS_LOCK:
+                if _supabase_account_get(username) is not None:
+                    raise AccountError("ACCOUNT_EXISTS", "이미 등록된 아이디입니다.", 409)
+                if email and _supabase_account_find_by_email(email):
+                    raise AccountError("EMAIL_EXISTS", ACCOUNT_ERROR_MESSAGES["EMAIL_EXISTS"], 409)
+                return _supabase_account_insert(account)
+        except SupabaseError as exc:
+            _supabase_log_failure("accounts.insert", exc)
+            if exc.status == 409:
+                if "email" in (exc.code or "").lower():
+                    raise AccountError("EMAIL_EXISTS", ACCOUNT_ERROR_MESSAGES["EMAIL_EXISTS"], 409) from None
+                raise AccountError("ACCOUNT_EXISTS", "이미 등록된 아이디입니다.", 409) from None
+            raise AccountError("STORAGE_ERROR", ACCOUNT_ERROR_MESSAGES["STORAGE_ERROR"], 503) from None
+    with _ACCOUNTS_LOCK:
+        store = _accounts_store_load()
+        accounts = store.setdefault("accounts", {})
+        if username in accounts:
+            raise AccountError("ACCOUNT_EXISTS", "이미 등록된 아이디입니다.", 409)
+        if email:
+            for other in accounts.values():
+                if isinstance(other, dict) and normalize_account_username(other.get("email")) == email:
+                    raise AccountError("EMAIL_EXISTS", ACCOUNT_ERROR_MESSAGES["EMAIL_EXISTS"], 409)
+        accounts[username] = account
+        store["version"] = 1
+        store["updatedAt"] = account.get("updatedAt")
+        _accounts_store_save(store)
+    return dict(account)
+
+
 def get_account(username):
     """계정 레코드 사본. 없으면 None."""
     key = normalize_account_username(username)
     if not key:
         return None
+    if supabase_configured():
+        try:
+            return _supabase_account_get(key)
+        except SupabaseError as exc:
+            _supabase_log_failure("accounts.get", exc)
+            raise AccountError("STORAGE_ERROR", ACCOUNT_ERROR_MESSAGES["STORAGE_ERROR"], 503) from None
     with _ACCOUNTS_LOCK:
         store = _accounts_store_load()
         account = store.get("accounts", {}).get(key)
@@ -839,10 +1236,17 @@ def account_public_info(account, secret=None, revoked=None, now=None):
         "username": normalize_account_username(account.get("username")),
         "displayName": str(account.get("displayName") or ""),
         "active": bool(account.get("active", True)),
+        "email": account.get("email") or None,
+        "phone": account.get("phone") or None,
+        "trialUsed": bool(account.get("trialUsed", False)),
+        # 자체 회원가입한 계정(약관 동의 시각이 있음) — 관리자 화면에서 '토큰 대기' 표시에 쓴다.
+        "selfRegistered": bool(account.get("agreedTermsAt")),
         "createdAt": account.get("createdAt"),
         "updatedAt": account.get("updatedAt"),
         "lastLoginAt": account.get("lastLoginAt"),
     }
+    if account.get("agreedTermsAt"):
+        info["agreedTermsAt"] = account.get("agreedTermsAt")
     info.update(account_token_state(account, secret=secret, revoked=revoked, now=now))
     return info
 
@@ -921,7 +1325,12 @@ def verify_account_session(token, secret=None, now=None):
     if error_code:
         return 401, account_error_payload(error_code), None
     username = normalize_account_username(payload.get("sub"))
-    account = get_account(username) if is_valid_account_username(username) else None
+    account = None
+    if is_valid_account_username(username):
+        try:
+            account = get_account(username)
+        except AccountError as exc:
+            return exc.status, {"ok": False, "error": exc.code, "message": exc.message}, None
     if account is None:
         return 401, account_error_payload("ACCOUNT_SESSION_INVALID"), None
     if not bool(account.get("active", True)):
@@ -999,14 +1408,27 @@ def account_login(username, password, secret):
     if not bool(account.get("active", True)):
         raise AccountError("ACCOUNT_INACTIVE", ACCOUNT_ERROR_MESSAGES["ACCOUNT_INACTIVE"], 403)
     now_text = _account_now_text()
-    with _ACCOUNTS_LOCK:
-        store = _accounts_store_load()
-        stored = store.get("accounts", {}).get(key)
-        if not isinstance(stored, dict):
-            raise AccountError("ACCOUNT_INVALID_CREDENTIALS", ACCOUNT_ERROR_MESSAGES["ACCOUNT_INVALID_CREDENTIALS"], 401)
-        stored["lastLoginAt"] = now_text
-        _accounts_store_save(store)
-        account = dict(stored)
+    if supabase_configured():
+        try:
+            with _ACCOUNTS_LOCK:
+                updated = _supabase_account_update(key, {"lastLoginAt": now_text})
+        except SupabaseError as exc:
+            # 마지막 로그인 시각 기록 실패로 로그인 자체를 막지는 않는다.
+            _supabase_log_failure("accounts.login_update", exc)
+            updated = None
+        if isinstance(updated, dict):
+            account = updated
+        else:
+            account = dict(account, lastLoginAt=now_text)
+    else:
+        with _ACCOUNTS_LOCK:
+            store = _accounts_store_load()
+            stored = store.get("accounts", {}).get(key)
+            if not isinstance(stored, dict):
+                raise AccountError("ACCOUNT_INVALID_CREDENTIALS", ACCOUNT_ERROR_MESSAGES["ACCOUNT_INVALID_CREDENTIALS"], 401)
+            stored["lastLoginAt"] = now_text
+            _accounts_store_save(store)
+            account = dict(stored)
     session_token, session_expires = issue_account_session(key, secret)
     info = account_public_info(account, secret=secret)
     info["ok"] = True
@@ -1060,7 +1482,32 @@ def _account_password_value(data):
     return None
 
 
+def _clean_account_email(raw_email):
+    email = normalize_account_username(raw_email)
+    if not email:
+        raise AccountError("INVALID_EMAIL", "이메일을 입력해주세요.", 400)
+    if len(email) > ACCOUNT_MAX_EMAIL_LENGTH or not ACCOUNT_EMAIL_RE.match(email):
+        raise AccountError("INVALID_EMAIL", ACCOUNT_ERROR_MESSAGES["INVALID_EMAIL"], 400)
+    return email
+
+
+def _clean_account_phone(raw_phone):
+    text = str(raw_phone or "").strip()
+    if not text:
+        return None
+    if len(text) > ACCOUNT_MAX_PHONE_LENGTH:
+        raise AccountError("INVALID_PHONE", ACCOUNT_ERROR_MESSAGES["INVALID_PHONE"], 400)
+    return text
+
+
+def _account_parse_terms_agreed(value):
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true", "yes", "on", "y", "동의")
+
+
 def account_create(data):
+    """관리자 계정 생성(기존 동작 유지 · 이메일·연락처는 선택)."""
     data = data if isinstance(data, dict) else {}
     username = normalize_account_username(data.get("username"))
     if not is_valid_account_username(username):
@@ -1075,27 +1522,71 @@ def account_create(data):
     token_text = None
     if token_value is not None and str(token_value).strip():
         token_text = _clean_account_token_for_store(token_value)
+    email = _clean_account_email(data.get("email")) if str(data.get("email") or "").strip() else None
+    phone = _clean_account_phone(data.get("phone"))
     now_text = _account_now_text()
-    with _ACCOUNTS_LOCK:
-        store = _accounts_store_load()
-        accounts = store.setdefault("accounts", {})
-        if username in accounts:
-            raise AccountError("ACCOUNT_EXISTS", "이미 등록된 아이디입니다.", 409)
-        account = {
-            "username": username,
-            "displayName": display_name,
-            "passwordHash": hash_account_password(password),
-            "active": True,
-            "token": token_text,
-            "createdAt": now_text,
-            "updatedAt": now_text,
-            "lastLoginAt": None,
-        }
-        accounts[username] = account
-        store["version"] = 1
-        store["updatedAt"] = now_text
-        _accounts_store_save(store)
-    return dict(account)
+    account = {
+        "username": username,
+        "displayName": display_name,
+        "passwordHash": hash_account_password(password),
+        "active": True,
+        "token": token_text,
+        "email": email,
+        "phone": phone,
+        "agreedTermsAt": None,
+        "trialUsed": False,
+        "createdAt": now_text,
+        "updatedAt": now_text,
+        "lastLoginAt": None,
+    }
+    return _account_insert_record(account)
+
+
+def account_register(data, now=None):
+    """자체 회원가입 — active=true, token=null, trialUsed=false (관리자 토큰 발급 대기).
+
+    자동 체험 토큰은 절대 발급하지 않는다. 관리자가 /admin 에서 이용 토큰을 연결해야
+    보호된 API(/req, /ned, /kepco, /api/inverter/*)를 쓸 수 있다.
+    """
+    data = data if isinstance(data, dict) else {}
+    username = normalize_account_username(data.get("username"))
+    if not is_valid_account_username(username):
+        raise AccountError(
+            "INVALID_USERNAME",
+            "아이디는 영문 소문자·숫자·_·-·. 로 된 3~32자여야 합니다.",
+            400,
+        )
+    password = str(_account_password_value(data) or "")
+    if len(password) < ACCOUNT_SIGNUP_MIN_PASSWORD_LENGTH or len(password) > ACCOUNT_MAX_PASSWORD_LENGTH:
+        raise AccountError(
+            "INVALID_PASSWORD",
+            "비밀번호는 %d자 이상 %d자 이하여야 합니다." % (ACCOUNT_SIGNUP_MIN_PASSWORD_LENGTH, ACCOUNT_MAX_PASSWORD_LENGTH),
+            400,
+        )
+    display_name = str(data.get("displayName") or "").strip()
+    if not display_name:
+        raise AccountError("INVALID_DISPLAY_NAME", ACCOUNT_ERROR_MESSAGES["INVALID_DISPLAY_NAME"], 400)
+    display_name = display_name[:ACCOUNT_MAX_DISPLAY_NAME_LENGTH]
+    email = _clean_account_email(data.get("email"))
+    phone = _clean_account_phone(data.get("phone"))
+    if not _account_parse_terms_agreed(data.get("agreedTerms")):
+        raise AccountError("TERMS_NOT_AGREED", ACCOUNT_ERROR_MESSAGES["TERMS_NOT_AGREED"], 400)
+    now_text = _account_now_text(now)
+    account = {
+        "username": username,
+        "displayName": display_name,
+        "passwordHash": hash_account_password(password),
+        "active": True,
+        "token": None,
+        "email": email,
+        "phone": phone,
+        "agreedTermsAt": _as_kst(now).isoformat(timespec="seconds"),
+        "trialUsed": False,
+        "createdAt": now_text,
+        "updatedAt": now_text,
+        "lastLoginAt": None,
+    }
+    return _account_insert_record(account)
 
 
 def account_update(data):
@@ -1118,15 +1609,44 @@ def account_update(data):
         token_value = data.get("token")
         token_text = "" if token_value is None else str(token_value).strip()
         changes["token"] = _clean_account_token_for_store(token_text) if token_text else None
+    if "email" in data and data.get("email") is not None:
+        email_text = str(data.get("email")).strip()
+        changes["email"] = _clean_account_email(email_text) if email_text else None
+    if "phone" in data:
+        changes["phone"] = _clean_account_phone(data.get("phone"))
     now_text = _account_now_text()
+    changes["updatedAt"] = now_text
+    if supabase_configured():
+        try:
+            with _ACCOUNTS_LOCK:
+                current = _supabase_account_get(username)
+                if not isinstance(current, dict):
+                    raise AccountError("ACCOUNT_NOT_FOUND", "계정을 찾을 수 없습니다: %s" % username, 404)
+                new_email = changes.get("email")
+                if new_email and normalize_account_username(new_email) != normalize_account_username(current.get("email")):
+                    if _supabase_account_find_by_email(normalize_account_username(new_email)):
+                        raise AccountError("EMAIL_EXISTS", ACCOUNT_ERROR_MESSAGES["EMAIL_EXISTS"], 409)
+                saved = _supabase_account_update(username, changes)
+        except SupabaseError as exc:
+            _supabase_log_failure("accounts.update", exc)
+            if exc.status == 409:
+                raise AccountError("EMAIL_EXISTS", ACCOUNT_ERROR_MESSAGES["EMAIL_EXISTS"], 409) from None
+            raise AccountError("STORAGE_ERROR", ACCOUNT_ERROR_MESSAGES["STORAGE_ERROR"], 503) from None
+        merged = dict(current)
+        merged.update(changes)
+        return saved if isinstance(saved, dict) else merged
     with _ACCOUNTS_LOCK:
         store = _accounts_store_load()
         accounts = store.setdefault("accounts", {})
         account = accounts.get(username)
         if not isinstance(account, dict):
             raise AccountError("ACCOUNT_NOT_FOUND", "계정을 찾을 수 없습니다: %s" % username, 404)
+        new_email = changes.get("email")
+        if new_email:
+            for other_name, other in accounts.items():
+                if other_name != username and isinstance(other, dict) and normalize_account_username(other.get("email")) == normalize_account_username(new_email):
+                    raise AccountError("EMAIL_EXISTS", ACCOUNT_ERROR_MESSAGES["EMAIL_EXISTS"], 409)
         account.update(changes)
-        account["updatedAt"] = now_text
         store["version"] = 1
         store["updatedAt"] = now_text
         _accounts_store_save(store)
@@ -1137,6 +1657,17 @@ def account_delete(username):
     key = normalize_account_username(username)
     if not key:
         raise AccountError("INVALID_REQUEST", "아이디(username)를 입력해주세요.", 400)
+    if supabase_configured():
+        try:
+            with _ACCOUNTS_LOCK:
+                current = _supabase_account_get(key)
+                if not isinstance(current, dict):
+                    raise AccountError("ACCOUNT_NOT_FOUND", "계정을 찾을 수 없습니다: %s" % key, 404)
+                _supabase_account_delete(key)
+        except SupabaseError as exc:
+            _supabase_log_failure("accounts.delete", exc)
+            raise AccountError("STORAGE_ERROR", ACCOUNT_ERROR_MESSAGES["STORAGE_ERROR"], 503) from None
+        return key
     with _ACCOUNTS_LOCK:
         store = _accounts_store_load()
         accounts = store.setdefault("accounts", {})
@@ -1150,9 +1681,16 @@ def account_delete(username):
 
 
 def list_accounts_info(secret=None):
-    with _ACCOUNTS_LOCK:
-        store = _accounts_store_load()
-        records = [dict(item) for item in store.get("accounts", {}).values() if isinstance(item, dict)]
+    if supabase_configured():
+        try:
+            records = _supabase_accounts_all()
+        except SupabaseError as exc:
+            _supabase_log_failure("accounts.list", exc)
+            raise AccountError("STORAGE_ERROR", ACCOUNT_ERROR_MESSAGES["STORAGE_ERROR"], 503) from None
+    else:
+        with _ACCOUNTS_LOCK:
+            store = _accounts_store_load()
+            records = [dict(item) for item in store.get("accounts", {}).values() if isinstance(item, dict)]
     records.sort(key=lambda item: (str(item.get("createdAt") or ""), str(item.get("username") or "")))
     return [account_public_info(item, secret=secret) for item in records]
 
@@ -1161,18 +1699,33 @@ def account_set_token(username, token):
     """계정에 이용 토큰을 저장·연결한다. 갱신된 공개 정보를 돌려준다."""
     key = normalize_account_username(username)
     now_text = _account_now_text()
-    with _ACCOUNTS_LOCK:
-        store = _accounts_store_load()
-        account = store.get("accounts", {}).get(key)
-        if not isinstance(account, dict):
-            raise AccountError("ACCOUNT_NOT_FOUND", "계정을 찾을 수 없습니다: %s" % key, 404)
-        account["token"] = token
-        account["updatedAt"] = now_text
-        store["version"] = 1
-        store["updatedAt"] = now_text
-        _accounts_store_save(store)
-        saved = dict(account)
-    info = account_public_info(saved)
+    if supabase_configured():
+        try:
+            with _ACCOUNTS_LOCK:
+                current = _supabase_account_get(key)
+                if not isinstance(current, dict):
+                    raise AccountError("ACCOUNT_NOT_FOUND", "계정을 찾을 수 없습니다: %s" % key, 404)
+                changes = {"token": token, "updatedAt": now_text}
+                saved = _supabase_account_update(key, changes)
+        except SupabaseError as exc:
+            _supabase_log_failure("accounts.set_token", exc)
+            raise AccountError("STORAGE_ERROR", ACCOUNT_ERROR_MESSAGES["STORAGE_ERROR"], 503) from None
+        merged = dict(current)
+        merged.update(changes)
+        saved_account = saved if isinstance(saved, dict) else merged
+    else:
+        with _ACCOUNTS_LOCK:
+            store = _accounts_store_load()
+            account = store.get("accounts", {}).get(key)
+            if not isinstance(account, dict):
+                raise AccountError("ACCOUNT_NOT_FOUND", "계정을 찾을 수 없습니다: %s" % key, 404)
+            account["token"] = token
+            account["updatedAt"] = now_text
+            store["version"] = 1
+            store["updatedAt"] = now_text
+            _accounts_store_save(store)
+            saved_account = dict(account)
+    info = account_public_info(saved_account)
     info["ok"] = True
     return info
 
@@ -1569,6 +2122,7 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
  .badge.ok { background:rgba(125,220,154,0.18); color:#7ddc9a; }
  .badge.warn { background:rgba(255,196,90,0.18); color:#ffc45a; }
  .badge.bad { background:rgba(255,138,138,0.2); color:#ff8a8a; }
+ #accountTable tr.pending-row td { background:rgba(255,196,90,0.07); }
 </style>
 </head>
 <body>
@@ -1651,7 +2205,7 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
     <h2>🏢 시공사 계정 관리</h2>
     <button class="primary" id="accountsReload">계정 새로고침</button>
   </div>
-  <div class="note" style="margin-top:4px;">위 <b>관리자 비밀번호</b>를 입력한 상태에서 누르면 계정 목록을 불러옵니다. 시공사는 앱의 <b>이용 토큰 설정 → 시공사 로그인</b>에서 이 아이디·비밀번호로 로그인하고, 만료·변경된 이용 토큰을 직접 충전합니다.</div>
+  <div class="note" style="margin-top:4px;">위 <b>관리자 비밀번호</b>를 입력한 상태에서 누르면 계정 목록을 불러옵니다. 앱에서 <b>회원가입</b>한 계정은 <b>토큰 대기</b>로 강조 표시되며, <b>토큰 연결</b>을 눌러 발급한 이용 토큰을 넣어 주면 바로 이용할 수 있습니다. 시공사는 앱의 <b>이용 토큰 설정 → 시공사 로그인</b>에서 이 아이디·비밀번호로 로그인하고, 만료·변경된 이용 토큰을 직접 충전합니다.</div>
   <div id="accountsMessage" class="message"></div>
   <div class="panel">
     <h3>새 시공사 계정 만들기</h3>
@@ -1669,7 +2223,7 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
     <h3>시공사 계정 목록 <span class="hint">(토큰 원문·비밀번호는 표시하지 않음)</span></h3>
     <div class="table-wrap">
       <table id="accountTable">
-        <thead><tr><th>업체명</th><th>아이디</th><th>연결 토큰 상태</th><th>토큰 ID</th><th>토큰 만료일</th><th>활성</th><th>마지막 로그인</th><th>관리</th></tr></thead>
+        <thead><tr><th>업체명</th><th>아이디</th><th>이메일</th><th>연락처</th><th>연결 토큰 상태</th><th>토큰 ID</th><th>토큰 만료일</th><th>활성</th><th>마지막 로그인</th><th>관리</th></tr></thead>
         <tbody id="accountBody"></tbody>
       </table>
     </div>
@@ -1931,10 +2485,14 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
     clearChildren(accountBody);
     (accounts || []).forEach(function (item) {
       var row = document.createElement('tr');
+      if (item.tokenStatus === 'missing') { row.className = 'pending-row'; }
       addCell(row, item.displayName || '-');
       addCell(row, item.username || '-', 'mono');
+      addCell(row, item.email || '-', 'mono');
+      addCell(row, item.phone || '-', 'mono');
       var tokenCell = addCell(row, '');
-      tokenCell.appendChild(tokenStatusBadge(item.tokenStatus, item.label));
+      var pendingLabel = (item.tokenStatus === 'missing' && item.selfRegistered) ? '토큰 대기' : item.label;
+      tokenCell.appendChild(tokenStatusBadge(item.tokenStatus, pendingLabel));
       addCell(row, item.tokenId || '-', 'mono');
       addCell(row, item.expiresAt || '-', 'mono');
       var activeCell = addCell(row, '');
@@ -3537,11 +4095,8 @@ def sanitize_inverter_site(raw):
     return site
 
 
-def inverter_sites_list(token_id):
-    key = _inverter_token_key(token_id)
-    with _INVERTER_SITES_LOCK:
-        store = _inverter_store_load()
-        sites = store.get("sites", {}).get(key, [])
+def _inverter_sites_public_list(sites):
+    """저장된 발전소 목록에서 조회용 필드만 골라 돌려준다(파일·Supabase 공통)."""
     if not isinstance(sites, list):
         return []
     out = []
@@ -3549,6 +4104,46 @@ def inverter_sites_list(token_id):
         if isinstance(item, dict):
             out.append({name: item.get(name) for name in _SITE_READONLY_KEYS if name in item})
     return out
+
+
+def _supabase_inverter_sites_get(key):
+    query = "token_id=%s&select=sites&limit=1" % _supabase_eq(key)
+    _status, data = supabase_rest_request("GET", "inverter_sites", query=query)
+    if not isinstance(data, list) or not data:
+        return []
+    row = data[0]
+    sites = row.get("sites") if isinstance(row, dict) else None
+    return sites if isinstance(sites, list) else []
+
+
+def _supabase_inverter_sites_put(key, sites):
+    """token_id 기준 upsert(없으면 삽입, 있으면 sites·updated_at 갱신)."""
+    row = {
+        "token_id": key,
+        "sites": sites,
+        "updated_at": now_kst().isoformat(timespec="seconds"),
+    }
+    supabase_rest_request(
+        "POST",
+        "inverter_sites",
+        body=row,
+        prefer="resolution=merge-duplicates,return=representation",
+    )
+
+
+def inverter_sites_list(token_id):
+    key = _inverter_token_key(token_id)
+    if supabase_configured():
+        try:
+            sites = _supabase_inverter_sites_get(key)
+        except SupabaseError as exc:
+            _supabase_log_failure("inverter_sites.get", exc)
+            raise InverterRelayError("SITES_LOAD_FAILED", "발전소 목록을 불러오지 못했습니다.", 500) from None
+        return _inverter_sites_public_list(sites)
+    with _INVERTER_SITES_LOCK:
+        store = _inverter_store_load()
+        sites = store.get("sites", {}).get(key, [])
+    return _inverter_sites_public_list(sites)
 
 
 def inverter_sites_save(token_id, raw_sites):
@@ -3565,6 +4160,13 @@ def inverter_sites_save(token_id, raw_sites):
         seen_ids.add(site["id"])
         cleaned.append(site)
     key = _inverter_token_key(token_id)
+    if supabase_configured():
+        try:
+            _supabase_inverter_sites_put(key, cleaned)
+        except SupabaseError as exc:
+            _supabase_log_failure("inverter_sites.save", exc)
+            raise InverterRelayError("SITES_SAVE_FAILED", "발전소 목록을 저장하지 못했습니다.", 500) from None
+        return cleaned
     with _INVERTER_SITES_LOCK:
         store = _inverter_store_load()
         store.setdefault("sites", {})[key] = cleaned
@@ -4101,7 +4703,7 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
         return self._send_json(payload, 200)
 
     def _handle_auth_post(self, pathname):
-        """POST /api/auth/login · /api/auth/redeem-token"""
+        """POST /api/auth/login · /api/auth/redeem-token · /api/auth/register"""
         ip = client_ip(self.headers, self.client_address)
         allowed, _remaining = RATE_LIMITER.allow(ip, rate_limit_per_min())
         if not allowed:
@@ -4115,8 +4717,23 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
                 429,
                 {"Retry-After": str(RATE_WINDOW_SEC), "Connection": "close"},
             )
+        is_register = pathname in AUTH_REGISTER_PATHS
+        if is_register:
+            # 회원가입 도배 방지: IP당 10분에 10회
+            reg_allowed, retry_after = REGISTER_RATE_LIMITER.allow(ip)
+            if not reg_allowed:
+                self.close_connection = True
+                return self._send_json(
+                    {
+                        "ok": False,
+                        "error": "rate_limited",
+                        "message": "회원가입 시도가 너무 많습니다. 잠시 후 다시 시도해주세요.",
+                    },
+                    429,
+                    {"Retry-After": str(retry_after), "Connection": "close"},
+                )
         secret = get_token_secret()
-        if not secret:
+        if not is_register and not secret:
             self.close_connection = True
             return self._send_json(
                 {
@@ -4142,6 +4759,35 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
                 400,
             )
 
+        if is_register:
+            # 자체 회원가입 — 토큰 없는 계정만 만든다(자동 체험 토큰 없음).
+            try:
+                account = account_register(data)
+            except AccountError as exc:
+                safe_log(
+                    "POST %s refused: %s" % (pathname, exc.code),
+                    secret,
+                    get_admin_password(),
+                    get_supabase_service_key(),
+                    get_key(),
+                    get_kepco_key(),
+                )
+                self._record_access(pathname, exc.status, ip=ip)
+                return self._send_json(
+                    {"ok": False, "error": exc.code, "message": exc.message}, exc.status
+                )
+            info = account_public_info(account, secret=secret or "")
+            info["ok"] = True
+            self._record_access(pathname, 201, ip=ip)
+            return self._send_json(
+                {
+                    "ok": True,
+                    "account": info,
+                    "message": "회원가입이 완료되었습니다. 관리자 확인 후 이용 토큰이 발급됩니다.",
+                },
+                201,
+            )
+
         if pathname == AUTH_LOGIN_PATH:
             username = normalize_account_username(data.get("username"))
             password = str(data.get("password") or "")
@@ -4157,6 +4803,7 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
                     "POST /api/auth/login refused: %s" % exc.code,
                     secret,
                     get_admin_password(),
+                    get_supabase_service_key(),
                     get_key(),
                     get_kepco_key(),
                 )
