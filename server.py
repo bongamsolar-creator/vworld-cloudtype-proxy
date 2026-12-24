@@ -74,6 +74,15 @@ VWorld 프록시 서버 (클라우드타입 Cloudtype 배포용)
   POST /api/auth/login                                      시공사 계정 로그인(계정 세션 토큰 발급)
   GET  /api/auth/me                                         로그인한 시공사 계정·연결 토큰 상태
   POST /api/auth/redeem-token                               로그인한 계정에 이용 토큰 등록/충전
+  GET /monitor                                              솔라뷰(SolarView) 전용 모니터링 웹 앱(한국어 HTML, 외부 CDN 없음)
+  POST /api/solarview/auth/signup                           솔라뷰 회원가입(가입 즉시 활성 · 설계 앱 토큰 불필요)
+  POST /api/solarview/auth/login                            솔라뷰 로그인(sv_ 세션 토큰 30일)
+  POST /api/solarview/auth/logout                           솔라뷰 로그아웃(클라이언트 세션 폐기 안내)
+  GET  /api/solarview/auth/me                               솔라뷰 로그인 회원 정보
+  GET/POST/DELETE /api/solarview/sites                      솔라뷰 계정별 발전소 목록 CRUD(sv_ 세션 인증)
+  POST /api/solarview/query                                 솔라뷰 인버터 조회 중계(sv_ 세션 인증 · 기존 inverter_query 재사용)
+  POST /admin/solarview/list                                솔라뷰 회원 목록(관리자 비밀번호 필요)
+  POST /admin/solarview/update                              솔라뷰 회원 활성/비활성 토글(관리자 비밀번호 필요)
   GET /req/address                                          주소→좌표 (지오코딩)
   GET /req/data                                             2D 데이터 GetFeature (지적도·용도지역)
   GET /ned/data/ladfrlList                                  토지임야목록 (토지대장 면적)
@@ -84,9 +93,10 @@ VWorld 프록시 서버 (클라우드타입 Cloudtype 배포용)
       (앱이 보낸 apiKey는 버리고 서버의 KEPCO_KEY를 apiKey로 채운다.)
   GET /api/inverter/sites                                   토큰별 등록 발전소 목록 조회 (이용 토큰 인증)
   POST /api/inverter/sites                                  토큰별 등록 발전소 목록 저장 (이용 토큰 인증)
-  POST /api/inverter/query                                  인버터 조회 중계 (KACO WMS · SMA Sunny WebBox · 현대/Chint CPS Modbus, 이용 토큰 인증)
+  POST /api/inverter/query                                  인버터 조회 중계 (KACO WMS · SMA Sunny WebBox · 현대/Chint CPS Modbus · 금비전자/REMS 표준, 이용 토큰 인증)
       · 조회 전용 화이트리스트, SSRF(사설·내부망 IP) 차단, 20초 메모리 캐시(force 시 우회)
       · hyundaiChint: Chint/CPS 403X Modbus FC04(Read Input Registers) 읽기 전용(쓰기 없음)
+      · rems: 금비전자 등 국내 REMS(신재생에너지 표준 프로토콜 v1.3) 상태 요청(7E 국번 01 CRC → 7E 국번 02 00 1A 26B CRC) 읽기 전용
   GET /api/market/smp-rec                                   KPX 육지 SMP 평균가 · REC 현물 평균가·종가·거래량 (시장 시세 중계)
       · 별칭 /market/smp-rec · 1시간 메모리 캐시 · refresh=1 시 강제 갱신(최소 60초 간격)
       · TOKEN_SECRET 설정 시 다른 보호 API 와 같이 이용 토큰(또는 계정 세션) 필요
@@ -94,7 +104,7 @@ VWorld 프록시 서버 (클라우드타입 Cloudtype 배포용)
       · 별칭 /market/solar-hours · 0.1° 격자 24시간 메모리 캐시
       · 일발전시간 = PSH(kWh/㎡·일) × 경사보정 1.15 × 성능비 PR 0.80
 
-그 밖의 경로는 404, GET 외 메서드는 405(OPTIONS 제외, /admin/issue·/admin/stats·/api/inverter/* POST 만 예외)로 응답한다.
+그 밖의 경로는 404, GET 외 메서드는 405(OPTIONS 제외, /admin/* · /api/auth/* · /api/inverter/* · /api/solarview/* POST 와 DELETE /api/solarview/sites 만 예외)로 응답한다.
 접속 현황은 서버 메모리에만 쌓이며(서버 재시작 시 초기화), 관리자 비밀번호를 확인한 응답에만 담는다.
 웹 폴더가 있으면 GET·HEAD로 정적 웹 앱 파일을 서빙한다(웹 폴더 바깥은 경로 탈출 차단).
 """
@@ -183,7 +193,13 @@ ADMIN_ACCOUNTS_PATHS = frozenset({
     ADMIN_ACCOUNTS_UPDATE_PATH,
     ADMIN_ACCOUNTS_DELETE_PATH,
 })
-ADMIN_POST_PATHS = frozenset({ADMIN_ISSUE_PATH, ADMIN_STATS_PATH}) | ADMIN_ACCOUNTS_PATHS
+# 솔라뷰(SolarView) 회원 관리(관리자 페이지 섹션 전용)
+ADMIN_SOLARVIEW_LIST_PATH = "/admin/solarview/list"
+ADMIN_SOLARVIEW_UPDATE_PATH = "/admin/solarview/update"
+ADMIN_SOLARVIEW_PATHS = frozenset({ADMIN_SOLARVIEW_LIST_PATH, ADMIN_SOLARVIEW_UPDATE_PATH})
+ADMIN_POST_PATHS = (
+    frozenset({ADMIN_ISSUE_PATH, ADMIN_STATS_PATH}) | ADMIN_ACCOUNTS_PATHS | ADMIN_SOLARVIEW_PATHS
+)
 
 # 시공사 계정 로그인 / 이용 토큰 충전 (2단계)
 AUTH_LOGIN_PATH = "/api/auth/login"
@@ -194,6 +210,19 @@ AUTH_REGISTER_PATH = "/api/auth/register"
 AUTH_REGISTER_ALIAS_PATHS = frozenset({"/api/account/register", "/account/register"})
 AUTH_REGISTER_PATHS = frozenset({AUTH_REGISTER_PATH}) | AUTH_REGISTER_ALIAS_PATHS
 AUTH_POST_PATHS = frozenset({AUTH_LOGIN_PATH, AUTH_REDEEM_PATH}) | AUTH_REGISTER_PATHS
+KST = timezone(timedelta(hours=9))
+TOKEN_PREFIX = "AIN"
+TOKEN_ID_LENGTH = 6
+TOKEN_SIG_LENGTH = 12
+TOKEN_ID_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+TOKEN_RE = re.compile(r"^AIN-(\d{8})-([A-Za-z0-9]{6})-([0-9A-Fa-f]{12})$")
+TOKEN_ERROR_MESSAGES = {
+    "TOKEN_REQUIRED": "이용 토큰이 필요합니다. 앱 설정에서 이용 토큰을 입력해주세요.",
+    "TOKEN_INVALID": "이용 토큰이 올바르지 않습니다.",
+    "TOKEN_EXPIRED": "이용 기간이 만료되었습니다.",
+    "TOKEN_REVOKED": "사용이 중지된 이용 토큰입니다.",
+}
+MAX_ADMIN_BODY_BYTES = 16 * 1024
 ACCOUNT_SESSION_PREFIX = "acct_"
 ACCOUNT_SESSION_SIG_LENGTH = 32
 ACCOUNT_SESSION_DAYS = 30
@@ -235,20 +264,47 @@ ACCOUNT_TOKEN_STATUS_LABELS = {
     "expired": "만료됨",
     "invalid": "유효하지 않음",
 }
-KST = timezone(timedelta(hours=9))
-TOKEN_PREFIX = "AIN"
-TOKEN_ID_LENGTH = 6
-TOKEN_SIG_LENGTH = 12
-TOKEN_ID_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-TOKEN_RE = re.compile(r"^AIN-(\d{8})-([A-Za-z0-9]{6})-([0-9A-Fa-f]{12})$")
-TOKEN_ERROR_MESSAGES = {
-    "TOKEN_REQUIRED": "이용 토큰이 필요합니다. 앱 설정에서 이용 토큰을 입력해주세요.",
-    "TOKEN_INVALID": "이용 토큰이 올바르지 않습니다.",
-    "TOKEN_EXPIRED": "이용 기간이 만료되었습니다.",
-    "TOKEN_REVOKED": "사용이 중지된 이용 토큰입니다.",
-}
-MAX_ADMIN_BODY_BYTES = 16 * 1024
 MAX_TOKEN_DAYS = 3650
+
+# 솔라뷰(SolarView) 전용 모니터링 서비스 — 설계 앱 계정·토큰과 분리된 sv_ 세션 네임스페이스
+SOLARVIEW_PAGE_PATH = "/monitor"
+SOLARVIEW_SIGNUP_PATH = "/api/solarview/auth/signup"
+SOLARVIEW_LOGIN_PATH = "/api/solarview/auth/login"
+SOLARVIEW_LOGOUT_PATH = "/api/solarview/auth/logout"
+SOLARVIEW_ME_PATH = "/api/solarview/auth/me"
+SOLARVIEW_SITES_PATH = "/api/solarview/sites"
+SOLARVIEW_QUERY_PATH = "/api/solarview/query"
+SOLARVIEW_AUTH_POST_PATHS = frozenset({
+    SOLARVIEW_SIGNUP_PATH,
+    SOLARVIEW_LOGIN_PATH,
+    SOLARVIEW_LOGOUT_PATH,
+})
+SOLARVIEW_POST_PATHS = frozenset({SOLARVIEW_SITES_PATH, SOLARVIEW_QUERY_PATH}) | SOLARVIEW_AUTH_POST_PATHS
+SOLARVIEW_SESSION_PREFIX = "sv_"
+SOLARVIEW_SESSION_SIG_LENGTH = 32
+SOLARVIEW_SESSION_DAYS = 30
+SOLARVIEW_SESSION_RE = re.compile(r"^sv_[A-Za-z0-9_-]+\.[0-9A-Fa-f]{32}$")
+SOLARVIEW_ERROR_MESSAGES = {
+    "INVALID_USERNAME": "아이디는 영문 소문자·숫자·_·-·. 로 된 3~32자여야 합니다.",
+    "INVALID_PASSWORD": "비밀번호는 %d자 이상 %d자 이하여야 합니다." % (
+        ACCOUNT_SIGNUP_MIN_PASSWORD_LENGTH,
+        ACCOUNT_MAX_PASSWORD_LENGTH,
+    ),
+    "INVALID_DISPLAY_NAME": "이름을 입력해주세요.",
+    "INVALID_PHONE": "연락처는 %d자 이하로 입력해주세요." % ACCOUNT_MAX_PHONE_LENGTH,
+    "USER_EXISTS": "이미 가입된 아이디입니다.",
+    "INVALID_CREDENTIALS": "아이디 또는 비밀번호가 올바르지 않습니다.",
+    "USER_INACTIVE": "비활성화된 계정입니다. 관리자에게 문의해주세요.",
+    "USER_NOT_FOUND": "솔라뷰 회원을 찾을 수 없습니다.",
+    "SESSION_REQUIRED": "솔라뷰 로그인이 필요합니다. 다시 로그인해주세요.",
+    "SESSION_INVALID": "로그인 정보가 올바르지 않습니다. 다시 로그인해주세요.",
+    "SESSION_EXPIRED": "로그인 기간이 만료되었습니다. 다시 로그인해주세요.",
+    "INVALID_REQUEST": "요청 형식이 올바르지 않습니다.",
+    "INVALID_SITE": "발전소 항목이 올바르지 않습니다.",
+    "SITE_NOT_FOUND": "해당 발전소를 찾을 수 없습니다.",
+    "TOO_MANY_SITES": "등록할 수 있는 발전소 수를 넘었습니다.",
+    "STORAGE_ERROR": "저장소에 연결하지 못했습니다. 잠시 후 다시 시도해주세요.",
+}
 
 # Supabase REST(PostgREST) 영구 저장 — 표준 라이브러리 urllib만 쓴다.
 SUPABASE_TIMEOUT_SEC = 8
@@ -2256,6 +2312,23 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
     <div id="accountEmpty" class="empty" style="display:none;">아직 등록된 시공사 계정이 없습니다.</div>
   </div>
 
+  <div class="stats-head">
+    <h2>☀️ 솔라뷰 회원</h2>
+    <button class="primary" id="svReload">회원 새로고침</button>
+  </div>
+  <div class="note" style="margin-top:4px;">위 <b>관리자 비밀번호</b>를 입력한 상태에서 누르면 솔라뷰(<b>/monitor</b>) 전용 회원 목록을 불러옵니다. 솔라뷰 회원은 설계 앱 시공사 계정과 별도 저장소에 보관되며, 가입 즉시 바로 사용할 수 있습니다. 필요하면 <b>비활성화</b>로 로그인·이용을 막을 수 있습니다.</div>
+  <div id="svMessage" class="message"></div>
+  <div class="panel">
+    <h3>솔라뷰 회원 목록 <span class="hint">(비밀번호·세션은 표시하지 않음)</span></h3>
+    <div class="table-wrap">
+      <table id="svUserTable">
+        <thead><tr><th>이름</th><th>아이디</th><th>연락처</th><th>발전소</th><th>활성</th><th>가입일</th><th>마지막 로그인</th><th>관리</th></tr></thead>
+        <tbody id="svUserBody"></tbody>
+      </table>
+    </div>
+    <div id="svUserEmpty" class="empty" style="display:none;">아직 가입한 솔라뷰 회원이 없습니다.</div>
+  </div>
+
   <div class="note">· 토큰은 발급일 기준 지정한 일수 뒤 날짜의 23:59:59(한국시간)까지 유효합니다.<br>· 서버에 TOKEN_SECRET 이 설정된 경우에만 데이터 요청에 토큰이 필요합니다.<br>· 토큰을 잃어버리면 같은 기간으로 새로 발급받고, 기존 토큰은 서버의 REVOKED_TOKENS 로 차단할 수 있습니다.<br>· 계정에 연결된 이용 토큰이 만료돼도 시공사는 <b>시공사 로그인</b> 후 새 이용 토큰을 충전해 계속 쓸 수 있고, 발전소 목록은 계정에 보관됩니다.</div>
 </div>
 <script>
@@ -2641,6 +2714,85 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
   accNewPassword.addEventListener('keydown', function (event) {
     if (event.key === 'Enter') { createAccount(); }
   });
+
+  // ----- 솔라뷰 회원 관리 -----
+  var svMessageEl = document.getElementById('svMessage');
+  var svUserBody = document.getElementById('svUserBody');
+  var svUserTable = document.getElementById('svUserTable');
+  var svUserEmpty = document.getElementById('svUserEmpty');
+  var svReload = document.getElementById('svReload');
+  function setSvMessage(text, kind) {
+    svMessageEl.textContent = text || '';
+    svMessageEl.className = 'message' + (kind ? ' ' + kind : '');
+  }
+  async function adminSolarviewPost(path, payload) {
+    var password = passwordEl.value;
+    if (!password) { setSvMessage('관리자 비밀번호를 입력하세요.', 'error'); passwordEl.focus(); throw new Error('no-password'); }
+    payload.adminPassword = password;
+    var response = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    var data = {};
+    try { data = await response.json(); } catch (e) { data = {}; }
+    if (!response.ok || !data.ok) {
+      throw new Error(data.message || ('요청 실패 (' + response.status + ')'));
+    }
+    return data;
+  }
+  function renderSolarviewUsers(users) {
+    clearChildren(svUserBody);
+    (users || []).forEach(function (item) {
+      var row = document.createElement('tr');
+      addCell(row, item.displayName || '-');
+      addCell(row, item.username || '-', 'mono');
+      addCell(row, item.phone || '-', 'mono');
+      addCell(row, item.siteCount != null ? item.siteCount + '개' : '-');
+      var activeCell = addCell(row, '');
+      var activeBadge = document.createElement('span');
+      activeBadge.className = 'badge ' + (item.active ? 'ok' : 'bad');
+      activeBadge.textContent = item.active ? '활성' : '비활성';
+      activeCell.appendChild(activeBadge);
+      addCell(row, item.createdAt || '-', 'mono');
+      addCell(row, item.lastLoginAt || '-', 'mono');
+      var actionCell = addCell(row, '');
+      var activeBtn = document.createElement('button');
+      activeBtn.textContent = item.active ? '비활성화' : '활성화';
+      activeBtn.addEventListener('click', function () { toggleSolarviewUser(item); });
+      actionCell.appendChild(activeBtn);
+      svUserBody.appendChild(row);
+    });
+    svUserTable.style.display = (users && users.length) ? '' : 'none';
+    svUserEmpty.style.display = (users && users.length) ? 'none' : 'block';
+  }
+  async function loadSolarviewUsers() {
+    var password = passwordEl.value;
+    if (!password) { setSvMessage('관리자 비밀번호를 입력하세요.', 'error'); passwordEl.focus(); return; }
+    svReload.disabled = true;
+    setSvMessage('솔라뷰 회원 목록을 불러오는 중...', '');
+    try {
+      var data = await adminSolarviewPost('/admin/solarview/list', {});
+      renderSolarviewUsers(data.users || []);
+      setSvMessage('', '');
+    } catch (e) {
+      svUserTable.style.display = 'none';
+      svUserEmpty.style.display = 'none';
+      setSvMessage(e.message === 'no-password' ? '관리자 비밀번호를 입력하세요.' : ('솔라뷰 회원 목록을 불러오지 못했습니다: ' + e.message), 'error');
+    } finally {
+      svReload.disabled = false;
+    }
+  }
+  async function toggleSolarviewUser(item) {
+    try {
+      await adminSolarviewPost('/admin/solarview/update', { username: item.username, active: !item.active });
+      setSvMessage((item.active ? '비활성화했습니다: ' : '활성화했습니다: ') + item.username, 'ok');
+      await loadSolarviewUsers();
+    } catch (e) {
+      setSvMessage('활성 상태를 변경하지 못했습니다: ' + e.message, 'error');
+    }
+  }
+  svReload.addEventListener('click', loadSolarviewUsers);
 })();
 </script>
 </body>
@@ -2649,7 +2801,7 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
 
 
 # ---------------------------------------------------------------------------
-# 인버터 모니터링 중계 (KACO WMS · SMA Sunny WebBox · 현대/Chint CPS Modbus)
+# 인버터 모니터링 중계 (KACO WMS · SMA Sunny WebBox · 현대/Chint CPS Modbus · 금비전자/REMS 표준)
 #
 #  · POST /api/inverter/query   현장 인버터 조회를 대신 실행해 JSON으로 돌려준다.
 #      KACO WMS    : http://<host>:<port>/cgi-bin/simpleserver  (SOAP XML)
@@ -2681,7 +2833,8 @@ INVERTER_DATA_DIR_ENV = "INVERTER_DATA_DIR"
 INVERTER_TYPE_KACO = "kaco_wms"
 INVERTER_TYPE_SMA = "sma_webbox"
 INVERTER_TYPE_CHINT = "hyundaiChint"
-INVERTER_TYPES = (INVERTER_TYPE_KACO, INVERTER_TYPE_SMA, INVERTER_TYPE_CHINT)
+INVERTER_TYPE_REMS = "rems"
+INVERTER_TYPES = (INVERTER_TYPE_KACO, INVERTER_TYPE_SMA, INVERTER_TYPE_CHINT, INVERTER_TYPE_REMS)
 # type 문자열은 대소문자·별칭을 허용하되 저장·응답에는 INVERTER_TYPES 의 정식 표기를 쓴다.
 INVERTER_TYPE_ALIASES = {
     "kaco_wms": INVERTER_TYPE_KACO,
@@ -2693,6 +2846,12 @@ INVERTER_TYPE_ALIASES = {
     "chintmodbus": INVERTER_TYPE_CHINT,
     "chint_modbus": INVERTER_TYPE_CHINT,
     "hdhyundai": INVERTER_TYPE_CHINT,
+    "rems": INVERTER_TYPE_REMS,
+    "rems_standard": INVERTER_TYPE_REMS,
+    "remsstandard": INVERTER_TYPE_REMS,
+    "rems_protocol": INVERTER_TYPE_REMS,
+    "keumbee": INVERTER_TYPE_REMS,
+    "금비전자": INVERTER_TYPE_REMS,
 }
 KACO_ALLOWED_COMMANDS = frozenset({1, 100, 27, 28, 29})
 KACO_STAT_COMMANDS = frozenset({27, 28, 29})
@@ -2766,6 +2925,41 @@ _CHINT_EXCEPTION_NAMES = {
     5: "Acknowledge",
     6: "Server Device Busy",
     11: "Gateway Target Failed",
+}
+# --- 금비전자 / REMS 표준 프로토콜 (한국에너지공단 신재생에너지 통신규격 가이드라인 v1.3) ---
+#  요청(5B): 7E | 국번(Station ID) | 01 | CRC16-Modbus(Low) | CRC16-Modbus(High) — 국번 1이면 7E 01 01 D1 88
+#  응답(33B): 7E | 국번 | 02 | 00 1A(데이터 26B) | Data | CRC16-Modbus(Low) | CRC16-Modbus(High)
+#  Data(26B, Big-endian): PV 전압·전류·출력 / 계통 전압·전류·출력 / 역률(×0.1) / 주파수(×0.1) / 누적 Wh(8B) / 고장 비트(2B)
+#  구현 규격은 kaco_monitor_app/lib/rems_protocol_client.dart 와 100% 동일하게 맞춘다.
+#  ※ 가이드라인은 태양광 데이터 26B 형식 하나만 정의(단상/삼상 별도 레이아웃 없음). DataLen≠26 이면 추측하지 않고 오류.
+REMS_DEFAULT_PORT = 8234  # USR-TCP232-304 공장 기본 원격 포트 기준
+REMS_DEFAULT_STATION_ID = 1
+REMS_STATION_ID_MIN = 1
+REMS_STATION_ID_MAX = 255
+REMS_CONNECT_TIMEOUT_SEC = 5.0
+REMS_RESPONSE_TIMEOUT_SEC = 5.0
+REMS_MAX_FRAME_BYTES = 1024
+REMS_SOP = 0x7E
+REMS_CMD_REQUEST = 0x01
+REMS_CMD_RESPONSE = 0x02
+REMS_DATA_LENGTH = 26
+REMS_FRAME_LENGTH = 33  # 5 + 26 + 2
+REMS_MAX_DATA_LENGTH = 250
+REMS_FAULT_EVENT_MASK = 0x1FFE  # 비트 1~12 (비트 0 은 운전 상태: 1=미작동)
+REMS_FAULT_BIT_LABELS = {
+    0: "인버터 미작동",
+    1: "태양전지 과전압",
+    2: "태양전지 저전압",
+    3: "태양전지 과전류",
+    4: "인버터 IGBT 에러",
+    5: "인버터 과온",
+    6: "계통 과전압",
+    7: "계통 저전압",
+    8: "계통 과전류",
+    9: "계통 과주파수",
+    10: "계통 저주파수",
+    11: "단독운전(정전)",
+    12: "지락(누전)",
 }
 PRIVATE_HOST_MESSAGE = "클라우드 서버에서는 내부망 IP에 접속할 수 없습니다. DDNS 또는 공인 IP를 입력해 주세요."
 
@@ -3269,6 +3463,8 @@ def inverter_default_port(itype):
         return 81
     if itype == INVERTER_TYPE_SMA:
         return 80
+    if itype == INVERTER_TYPE_REMS:
+        return REMS_DEFAULT_PORT
     return CHINT_DEFAULT_PORT
 
 
@@ -3800,6 +3996,308 @@ def clean_chint_transport(value):
     )
 
 
+# --- 금비전자 / REMS 표준 프로토콜 (읽기 전용) ---------------------------------
+#  kaco_monitor_app/lib/rems_protocol_client.dart 의 프레임·검증·해석 규칙을
+#  Python 표준 라이브러리(socket)로 그대로 옮긴 구현. 요청 Command 0x01(상태)만 보낸다.
+
+
+class RemsProtocolError(Exception):
+    """REMS 프레임·전송 오류."""
+
+    def __init__(self, message, is_timeout=False):
+        super().__init__(message)
+        self.message = message
+        self.is_timeout = is_timeout
+
+
+def rems_crc16_modbus(data):
+    """CRC16-Modbus (초기값 0xFFFF · 반사 다항식 0xA001)."""
+    return chint_crc16_modbus(data)
+
+
+def rems_append_crc16(body):
+    """본문 끝에 CRC16-Modbus 를 Low byte → High byte 순서로 붙인다."""
+    crc = rems_crc16_modbus(body)
+    return list(body) + [crc & 0xFF, (crc >> 8) & 0xFF]
+
+
+def build_rems_request(station_id):
+    """REMS 상태 요청: 7E | 국번 | 01 | CRC16(Low) | CRC16(High). 국번 1이면 7E 01 01 D1 88."""
+    if station_id < REMS_STATION_ID_MIN or station_id > REMS_STATION_ID_MAX:
+        raise RemsProtocolError(
+            "국번(Station ID)은 %d~%d 사이여야 합니다 (현재 %d)"
+            % (REMS_STATION_ID_MIN, REMS_STATION_ID_MAX, station_id)
+        )
+    return rems_append_crc16([REMS_SOP, station_id & 0xFF, REMS_CMD_REQUEST])
+
+
+def _rems_u16(data, offset):
+    return ((data[offset] & 0xFF) << 8) | (data[offset + 1] & 0xFF)
+
+
+def _rems_u64(data, offset):
+    value = 0
+    for i in range(8):
+        value = (value << 8) | (data[offset + i] & 0xFF)
+    return value
+
+
+def parse_rems_status(data, station_id=1, data_length=REMS_DATA_LENGTH, frame_hex=""):
+    """REMS 태양광 데이터 26바이트 → 실시간 값 dict (Dart RemsStatus 와 같은 필드)."""
+    if len(data) < REMS_DATA_LENGTH:
+        raise RemsProtocolError(
+            "REMS 데이터가 짧습니다 (%d바이트, 기대 %d바이트)" % (len(data), REMS_DATA_LENGTH)
+        )
+    d = [int(v) & 0xFF for v in data[:REMS_DATA_LENGTH]]
+    pv_v = _rems_u16(d, 0)
+    pv_c = _rems_u16(d, 2)
+    pv_w = _rems_u16(d, 4)
+    grid_v = _rems_u16(d, 6)
+    grid_c = _rems_u16(d, 8)
+    out_w = _rems_u16(d, 10)
+    pf_pct = _rems_u16(d, 12) / 10.0
+    freq_hz = _rems_u16(d, 14) / 10.0
+    total_wh = _rems_u64(d, 16)
+    fault = _rems_u16(d, 24)
+    fault_labels = [REMS_FAULT_BIT_LABELS[b] for b in range(0, 13) if fault & (1 << b)]
+    event_labels = [REMS_FAULT_BIT_LABELS[b] for b in range(1, 13) if fault & (1 << b)]
+    operating = (fault & 0x0001) == 0
+    is_fault = (fault & REMS_FAULT_EVENT_MASK) != 0
+    if is_fault:
+        status_text = "고장"
+    elif not operating:
+        status_text = "미작동 (대기·야간)"
+    else:
+        status_text = "발전 중" if out_w > 0 else "운전 중"
+    if is_fault:
+        names = ", ".join(event_labels[:4])
+        more = " 외 %d개" % (len(event_labels) - 4) if len(event_labels) > 4 else ""
+        status_sub = "고장 비트 0x%04X · %s%s" % (fault, names, more)
+    elif not operating:
+        status_sub = "고장 비트 0x%04X · 비트 0=1 (인버터 미작동)" % fault
+    else:
+        status_sub = "고장 비트 0x%04X · 정상" % fault
+    eff_pct = None if pv_w <= 0 else out_w / pv_w * 100.0
+    return {
+        "stationId": station_id,
+        "dataLength": data_length,
+        "pvVoltageV": pv_v,
+        "pvCurrentA": pv_c,
+        "pvPowerW": pv_w,
+        "pvPowerKw": pv_w / 1000.0,
+        "gridVoltageV": grid_v,
+        "gridCurrentA": grid_c,
+        "outputPowerW": out_w,
+        "outputPowerKw": out_w / 1000.0,
+        "powerFactorPct": pf_pct,
+        "frequencyHz": freq_hz,
+        "totalWh": total_wh,
+        "totalKwh": total_wh / 1000.0,
+        "faultCode": fault,
+        "faultHex": "0x%04X" % fault,
+        "isOperating": operating,
+        "isFault": is_fault,
+        "faultLabels": fault_labels,
+        "faultEventLabels": event_labels,
+        "efficiencyPct": eff_pct,
+        "statusText": status_text,
+        "statusSub": status_sub,
+        "dataHex": format_hex_bytes(d),
+        "frameHex": frame_hex,
+    }
+
+
+def parse_rems_response(frame, expected_station_id):
+    """REMS 응답 프레임(33바이트) 검증·해석. 실패하면 RemsProtocolError."""
+    frame = bytes(frame or b"")
+    raw = format_hex_bytes(frame) if frame else ""
+    if len(frame) < 5:
+        raise RemsProtocolError("잘못된 응답: 프레임이 너무 짧음 (%d바이트) raw=%s" % (len(frame), raw))
+    if (frame[0] & 0xFF) != REMS_SOP:
+        raise RemsProtocolError("SOP 불일치: 0x%02X (기대 0x7E) raw=%s" % (frame[0] & 0xFF, raw))
+    station = frame[1] & 0xFF
+    if station != expected_station_id:
+        raise RemsProtocolError(
+            "국번 불일치 (응답 %d, 기대 %d) raw=%s" % (station, expected_station_id, raw)
+        )
+    cmd = frame[2] & 0xFF
+    if cmd != REMS_CMD_RESPONSE:
+        raise RemsProtocolError(
+            "예상치 않은 Command 0x%02X (기대 0x02) raw=%s" % (cmd, raw)
+        )
+    data_len = ((frame[3] & 0xFF) << 8) | (frame[4] & 0xFF)
+    if data_len != REMS_DATA_LENGTH:
+        raise RemsProtocolError(
+            "데이터 길이 %d바이트 (REMS 태양광 표준 %d바이트와 다름) raw=%s"
+            % (data_len, REMS_DATA_LENGTH, raw)
+        )
+    total = 5 + data_len + 2
+    if len(frame) < total:
+        raise RemsProtocolError(
+            "프레임이 덜 왔습니다 (%d바이트, 기대 %d바이트) raw=%s" % (len(frame), total, raw)
+        )
+    body = list(frame[: 5 + data_len])
+    got = (frame[5 + data_len] & 0xFF) | ((frame[5 + data_len + 1] & 0xFF) << 8)
+    calc = rems_crc16_modbus(body)
+    if got != calc:
+        raise RemsProtocolError(
+            "CRC16 불일치 (받은 0x%04X, 계산 0x%04X) raw=%s" % (got, calc, raw)
+        )
+    return parse_rems_status(
+        body[5:], station_id=station, data_length=data_len, frame_hex=raw
+    )
+
+
+def _rems_timeout_message():
+    return "응답 시간 초과 (%dms 동안 응답 없음)" % int(round(REMS_RESPONSE_TIMEOUT_SEC * 1000))
+
+
+def _rems_extract_frame(buf):
+    """buf 앞의 0x7E 를 찾아 완전한 응답 프레임을 꺼낸다. 아직 덜 왔으면 None.
+
+    앞쪽 잡음 바이트는 버리고, DataLen 이 비정상(0 또는 250 초과)이면 받은 만큼 돌려
+    파서가 길이·raw HEX 와 함께 오류를 설명하게 한다.
+    """
+    while buf and (buf[0] & 0xFF) != REMS_SOP:
+        del buf[0]
+    if len(buf) < 5:
+        return None
+    data_len = ((buf[3] & 0xFF) << 8) | (buf[4] & 0xFF)
+    if data_len == 0 or data_len > REMS_MAX_DATA_LENGTH:
+        frame = bytes(buf)
+        del buf[:]
+        return frame
+    total = 5 + data_len + 2
+    if len(buf) < total:
+        return None
+    frame = bytes(buf[:total])
+    del buf[:total]
+    return frame
+
+
+def _rems_recv_more(sock, buf, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise RemsProtocolError(_rems_timeout_message(), is_timeout=True)
+    sock.settimeout(remaining)
+    try:
+        chunk = sock.recv(4096)
+    except socket.timeout:
+        raise RemsProtocolError(_rems_timeout_message(), is_timeout=True)
+    except OSError as exc:
+        raise RemsProtocolError("소켓 오류: %s" % exc)
+    if not chunk:
+        raise RemsProtocolError("연결이 닫혔습니다 (상대방이 연결을 끊음)")
+    buf.extend(chunk)
+    if len(buf) > REMS_MAX_FRAME_BYTES:
+        raise RemsProtocolError("응답이 너무 큽니다 (%d바이트 초과)" % REMS_MAX_FRAME_BYTES)
+
+
+def _rems_connect(addrs, port, timeout):
+    last_error = None
+    for addr in addrs:
+        sock = None
+        try:
+            sock = socket.create_connection((addr, port), timeout=timeout)
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            return sock
+        except OSError as exc:
+            last_error = exc
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    if last_error is not None:
+        raise InverterRelayError(
+            "UPSTREAM_UNREACHABLE",
+            "인버터에 연결하지 못했습니다. 호스트·포트와 현장 인터넷 연결을 확인해 주세요.",
+            502,
+        )
+    raise InverterRelayError("UPSTREAM_UNREACHABLE", "인버터에 연결하지 못했습니다.", 502)
+
+
+def _rems_error_to_relay(exc):
+    if exc.is_timeout:
+        return InverterRelayError(
+            "REMS_TIMEOUT",
+            "%s — 배선·국번(Station ID)·변환기 시리얼(9600 bps 8N1)·TCP Server 포트(8234·8899·20108 등)를 확인해 주세요."
+            % exc.message,
+            504,
+        )
+    return InverterRelayError("INVALID_RESPONSE", exc.message, 502)
+
+
+def rems_read_status(addrs, port, station_id):
+    """REMS 상태 요청(0x01) → 응답(0x02, 26바이트) 파싱. 반환 dict 에 진단용 rawHex 로그 포함."""
+    logs = []
+    request = build_rems_request(station_id)
+    label = "REMS 상태 요청 (0x01) · 국번 %d" % station_id
+    started = time.monotonic()
+    started_at = now_kst().strftime("%Y-%m-%d %H:%M:%S")
+    response_bytes = b""
+    ok = False
+    error_text = None
+    buf = bytearray()
+    sock = _rems_connect(addrs, port, REMS_CONNECT_TIMEOUT_SEC)
+    try:
+        sock.sendall(bytes(request))
+        deadline = time.monotonic() + REMS_RESPONSE_TIMEOUT_SEC
+        frame = None
+        while frame is None:
+            frame = _rems_extract_frame(buf)
+            if frame is None:
+                _rems_recv_more(sock, buf, deadline)
+        response_bytes = frame
+        status = parse_rems_response(frame, expected_station_id=station_id)
+        ok = True
+    except RemsProtocolError as exc:
+        error_text = exc.message
+        if not response_bytes and buf:
+            response_bytes = bytes(buf)
+            del buf[:]
+        raise _rems_error_to_relay(exc)
+    except OSError as exc:
+        error_text = "전송 오류: %s" % exc
+        raise InverterRelayError("INVALID_RESPONSE", error_text, 502)
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        logs.append({
+            "label": label,
+            "stationId": station_id,
+            "requestHex": format_hex_bytes(request),
+            "responseHex": format_hex_bytes(response_bytes) if response_bytes else "",
+            "ok": ok,
+            "error": error_text,
+            "elapsedMs": int(round((time.monotonic() - started) * 1000)),
+            "time": started_at,
+        })
+    status["rawHex"] = logs
+    return status
+
+
+def clean_rems_station_id(value):
+    if value is None or str(value).strip() == "":
+        return REMS_DEFAULT_STATION_ID
+    try:
+        station = int(str(value).strip())
+    except (TypeError, ValueError):
+        raise InverterRelayError(
+            "INVALID_STATION_ID", "국번(Station ID)은 1~255 사이 숫자여야 합니다.", 400
+        )
+    if station < REMS_STATION_ID_MIN or station > REMS_STATION_ID_MAX:
+        raise InverterRelayError(
+            "INVALID_STATION_ID", "국번(Station ID)은 1~255 사이 숫자여야 합니다.", 400
+        )
+    return station
+
+
 def build_inverter_request(payload):
     if not isinstance(payload, dict):
         raise InverterRelayError("INVALID_REQUEST", "요청 본문은 JSON 객체여야 합니다.", 400)
@@ -3807,7 +4305,7 @@ def build_inverter_request(payload):
     if not itype:
         raise InverterRelayError(
             "INVALID_TYPE",
-            "인버터 종류(type)는 kaco_wms, sma_webbox 또는 hyundaiChint 중 하나여야 합니다.",
+            "인버터 종류(type)는 kaco_wms, sma_webbox, hyundaiChint 또는 rems 중 하나여야 합니다.",
             400,
         )
     host = clean_inverter_host(payload.get("host"))
@@ -3866,6 +4364,12 @@ def build_inverter_request(payload):
         req["passwordMd5"] = password_md5
         if proc == "GetProcessData":
             req["params"] = sanitize_sma_process_params(payload.get("params"))
+    elif itype == INVERTER_TYPE_REMS:
+        # 금비전자 / REMS 표준 — 상태 요청(Command 0x01)만 (명령 선택 불가). stationId(또는 unitId) = 국번
+        station_raw = payload.get("stationId")
+        if station_raw is None:
+            station_raw = payload.get("unitId")
+        req["stationId"] = clean_rems_station_id(station_raw)
     else:
         # 현대/Chint (CPS 403X Modbus) — FC04 Read Input Registers 조회만 (명령·기능 코드 선택 불가)
         req["unitId"] = clean_chint_unit_id(payload.get("unitId"))
@@ -3947,6 +4451,16 @@ def execute_inverter_query(req):
         else:
             result = sma_call(host, port, addrs, proc, password_md5, None)
         return {"ok": True, "type": "sma_webbox", "proc": proc, "result": result}
+
+    if req["type"] == INVERTER_TYPE_REMS:
+        # 금비전자 / REMS 표준: 상태 요청(0x01) → 응답(0x02, 26바이트) 파싱 (읽기 전용)
+        rems_status = rems_read_status(addrs, port, req["stationId"])
+        return {
+            "ok": True,
+            "type": INVERTER_TYPE_REMS,
+            "stationId": req["stationId"],
+            "status": rems_status,
+        }
 
     # 현대/Chint (CPS 403X Modbus): FC04 0x0000~0x0045 블록 읽기 (긴 블록 예외 시 32+38 자동 분할)
     status = chint_read_status(addrs, port, req["unitId"], req["modbusTransport"])
@@ -4069,7 +4583,7 @@ def sanitize_inverter_site(raw):
     if not itype:
         raise InverterRelayError(
             "INVALID_SITE",
-            "발전소 '%s'의 종류(type)는 kaco_wms, sma_webbox 또는 hyundaiChint 중 하나여야 합니다." % name,
+            "발전소 '%s'의 종류(type)는 kaco_wms, sma_webbox, hyundaiChint 또는 rems 중 하나여야 합니다." % name,
             400,
         )
     default_port = inverter_default_port(itype)
@@ -4118,6 +4632,28 @@ def sanitize_inverter_site(raw):
         site["model"] = model
         site["unitId"] = unit_id
         site["modbusTransport"] = transport
+    if itype == INVERTER_TYPE_REMS:
+        # 금비전자 / REMS 표준 전용 필드: unitId = 국번(Station ID, 1~255, 기본 1)
+        unit_raw = raw.get("stationId")
+        if unit_raw is None:
+            unit_raw = raw.get("unitId")
+        if unit_raw is None or str(unit_raw).strip() == "":
+            station_id = REMS_DEFAULT_STATION_ID
+        else:
+            if isinstance(unit_raw, bool):
+                station_id = -1
+            else:
+                try:
+                    station_id = int(str(unit_raw).strip())
+                except (TypeError, ValueError):
+                    station_id = -1
+            if station_id < REMS_STATION_ID_MIN or station_id > REMS_STATION_ID_MAX:
+                raise InverterRelayError(
+                    "INVALID_SITE",
+                    "발전소 '%s'의 국번(Station ID, unitId)은 1~255 사이 숫자여야 합니다." % name,
+                    400,
+                )
+        site["unitId"] = station_id
     return site
 
 
@@ -4200,6 +4736,621 @@ def inverter_sites_save(token_id, raw_sites):
         store["updatedAt"] = now_kst().strftime("%Y-%m-%d %H:%M:%S")
         _inverter_store_save(store)
     return cleaned
+
+
+# ---------------------------------------------------------------------------
+# 솔라뷰(SolarView) 전용 회원·발전소 저장 + 세션 — 설계 앱 저장소와 완전 분리
+#
+#  · 저장소: SUPABASE_URL·SUPABASE_SERVICE_ROLE_KEY 가 있고 solarview_users·solarview_sites
+#    테이블이 있으면 Supabase REST(PostgREST), 아니면(환경변수 없음·테이블 없음)
+#    INVERTER_DATA_DIR 의 solarview_users.json · solarview_sites.json 파일로 자동 폴백한다.
+#  · 비밀번호: 시공사 계정과 같은 pbkdf2_sha256 + 랜덤 salt 해시(평문 저장 없음).
+#  · 세션 토큰: sv_<b64payload>.<sig> — TOKEN_SECRET HMAC-SHA256 서명, 30일 만료.
+#    acct_(설계 앱 계정)·AIN-(이용 토큰)과 접두사 네임스페이스가 달라 서로 거부된다.
+# ---------------------------------------------------------------------------
+
+_SOLARVIEW_LOCK = threading.Lock()
+SOLARVIEW_TABLE_MISSING_CODES = ("42P01", "PGRST205", "PGRST106")
+
+
+class SolarViewError(Exception):
+    """솔라뷰 API에서 클라이언트에 돌려 줄 오류."""
+
+    def __init__(self, code, message=None, status=400):
+        text = message or SOLARVIEW_ERROR_MESSAGES.get(code, code)
+        super().__init__(text)
+        self.code = code
+        self.message = text
+        self.status = status
+
+
+def solarview_error_payload(code):
+    return {
+        "ok": False,
+        "error": code,
+        "message": SOLARVIEW_ERROR_MESSAGES.get(code, code),
+    }
+
+
+def get_solarview_users_file():
+    return os.path.join(get_inverter_data_dir(), "solarview_users.json")
+
+
+def get_solarview_sites_file():
+    return os.path.join(get_inverter_data_dir(), "solarview_sites.json")
+
+
+def _solarview_store_load(path, root_key):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {"version": 1, root_key: {}}
+    if not isinstance(data, dict) or not isinstance(data.get(root_key), dict):
+        return {"version": 1, root_key: {}}
+    return data
+
+
+def _solarview_store_save(path, store):
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    tmp = path + ".tmp.%d.%d" % (os.getpid(), threading.get_ident())
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(store, handle, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def _solarview_missing_table(exc):
+    """Supabase 에 테이블이 없거나 스키마에 노출되지 않았을 때 True(→ 파일 저장소로 폴백)."""
+    if not isinstance(exc, SupabaseError):
+        return False
+    if exc.status == 404:
+        return True
+    return str(exc.code or "").upper() in SOLARVIEW_TABLE_MISSING_CODES
+
+
+def _solarview_log_fallback(action, exc):
+    safe_log(
+        "solarview %s: Supabase 테이블을 쓸 수 없어 로컬 JSON으로 폴백합니다 (%s)" % (action, _error_text(exc)),
+        get_supabase_service_key(),
+        get_supabase_url(),
+        get_token_secret(),
+        get_admin_password(),
+        get_key(),
+        get_kepco_key(),
+    )
+
+
+def _solarview_user_from_row(row):
+    if not isinstance(row, dict):
+        return None
+    return {
+        "username": normalize_account_username(row.get("username")),
+        "displayName": str(row.get("display_name") or ""),
+        "passwordHash": str(row.get("password_hash") or ""),
+        "active": bool(row.get("active", True)),
+        "phone": row.get("phone") or None,
+        "createdAt": _account_time_text(row.get("created_at")),
+        "updatedAt": _account_time_text(row.get("updated_at")),
+        "lastLoginAt": _account_time_text(row.get("last_login_at")),
+    }
+
+
+_SOLARVIEW_USER_COLUMNS = {
+    "displayName": "display_name",
+    "passwordHash": "password_hash",
+    "active": "active",
+    "phone": "phone",
+    "lastLoginAt": "last_login_at",
+    "updatedAt": "updated_at",
+}
+
+
+def _solarview_user_row_from_changes(changes):
+    row = {}
+    for field, value in changes.items():
+        column = _SOLARVIEW_USER_COLUMNS.get(field)
+        if not column:
+            continue
+        if column in ("last_login_at", "updated_at"):
+            row[column] = _account_iso_text(value)
+        else:
+            row[column] = value
+    return row
+
+
+def _solarview_user_insert_row(user):
+    return {
+        "username": normalize_account_username(user.get("username")),
+        "display_name": str(user.get("displayName") or ""),
+        "password_hash": str(user.get("passwordHash") or ""),
+        "active": bool(user.get("active", True)),
+        "phone": user.get("phone") or None,
+        "created_at": _account_iso_text(user.get("createdAt")),
+        "updated_at": _account_iso_text(user.get("updatedAt")),
+        "last_login_at": _account_iso_text(user.get("lastLoginAt")),
+    }
+
+
+def _supabase_solarview_user_get(username):
+    query = "username=%s&select=*&limit=1" % _supabase_eq(username)
+    _status, data = supabase_rest_request("GET", "solarview_users", query=query)
+    if isinstance(data, list) and data:
+        return _solarview_user_from_row(data[0])
+    return None
+
+
+def _supabase_solarview_users_all():
+    query = "select=*&order=created_at.asc,username.asc"
+    _status, data = supabase_rest_request("GET", "solarview_users", query=query)
+    if not isinstance(data, list):
+        return []
+    return [item for item in (_solarview_user_from_row(row) for row in data) if item]
+
+
+def _supabase_solarview_user_insert(user):
+    row = _solarview_user_insert_row(user)
+    _status, data = supabase_rest_request("POST", "solarview_users", body=row, prefer="return=representation")
+    if isinstance(data, list) and data:
+        saved = _solarview_user_from_row(data[0])
+        if saved:
+            return saved
+    return dict(user)
+
+
+def _supabase_solarview_user_update(username, changes):
+    row = _solarview_user_row_from_changes(changes)
+    query = "username=%s" % _supabase_eq(username)
+    _status, data = supabase_rest_request(
+        "PATCH", "solarview_users", query=query, body=row, prefer="return=representation"
+    )
+    if isinstance(data, list) and data:
+        return _solarview_user_from_row(data[0])
+    return None
+
+
+def _supabase_solarview_sites_get(username):
+    query = "username=%s&select=sites&limit=1" % _supabase_eq(username)
+    _status, data = supabase_rest_request("GET", "solarview_sites", query=query)
+    if not isinstance(data, list) or not data:
+        return []
+    row = data[0]
+    sites = row.get("sites") if isinstance(row, dict) else None
+    return sites if isinstance(sites, list) else []
+
+
+def _supabase_solarview_sites_put(username, sites):
+    row = {
+        "username": username,
+        "sites": sites,
+        "updated_at": now_kst().isoformat(timespec="seconds"),
+    }
+    supabase_rest_request(
+        "POST", "solarview_sites", body=row, prefer="resolution=merge-duplicates,return=representation"
+    )
+
+
+def _supabase_solarview_sites_all():
+    query = "select=username,sites"
+    _status, data = supabase_rest_request("GET", "solarview_sites", query=query)
+    if not isinstance(data, list):
+        return {}
+    out = {}
+    for row in data:
+        if not isinstance(row, dict):
+            continue
+        name = normalize_account_username(row.get("username"))
+        sites = row.get("sites")
+        if name:
+            out[name] = sites if isinstance(sites, list) else []
+    return out
+
+
+def get_solarview_user(username):
+    key = normalize_account_username(username)
+    if not key:
+        return None
+    if supabase_configured():
+        try:
+            return _supabase_solarview_user_get(key)
+        except SupabaseError as exc:
+            if not _solarview_missing_table(exc):
+                _supabase_log_failure("solarview_users.get", exc)
+                raise SolarViewError("STORAGE_ERROR", status=503) from None
+            _solarview_log_fallback("solarview_users.get", exc)
+    with _SOLARVIEW_LOCK:
+        store = _solarview_store_load(get_solarview_users_file(), "users")
+        user = store.get("users", {}).get(key)
+    return dict(user) if isinstance(user, dict) else None
+
+
+def list_solarview_users():
+    if supabase_configured():
+        try:
+            records = _supabase_solarview_users_all()
+        except SupabaseError as exc:
+            if not _solarview_missing_table(exc):
+                _supabase_log_failure("solarview_users.list", exc)
+                raise SolarViewError("STORAGE_ERROR", status=503) from None
+            _solarview_log_fallback("solarview_users.list", exc)
+        else:
+            records.sort(key=lambda item: (str(item.get("createdAt") or ""), str(item.get("username") or "")))
+            return records
+    with _SOLARVIEW_LOCK:
+        store = _solarview_store_load(get_solarview_users_file(), "users")
+        records = [dict(item) for item in store.get("users", {}).values() if isinstance(item, dict)]
+    records.sort(key=lambda item: (str(item.get("createdAt") or ""), str(item.get("username") or "")))
+    return records
+
+
+def solarview_public_info(user):
+    user = user or {}
+    return {
+        "username": normalize_account_username(user.get("username")),
+        "displayName": str(user.get("displayName") or ""),
+        "phone": user.get("phone") or None,
+        "active": bool(user.get("active", True)),
+        "createdAt": user.get("createdAt"),
+        "updatedAt": user.get("updatedAt"),
+        "lastLoginAt": user.get("lastLoginAt"),
+    }
+
+
+def solarview_signup(data, now=None):
+    """솔라뷰 회원가입 — 가입 즉시 활성(관리자 승인·이용 토큰 불필요)."""
+    data = data if isinstance(data, dict) else {}
+    username = normalize_account_username(data.get("username"))
+    if not is_valid_account_username(username):
+        raise SolarViewError("INVALID_USERNAME", status=400)
+    password = str(data.get("password") or "")
+    if len(password) < ACCOUNT_SIGNUP_MIN_PASSWORD_LENGTH or len(password) > ACCOUNT_MAX_PASSWORD_LENGTH:
+        raise SolarViewError("INVALID_PASSWORD", status=400)
+    display_name = str(data.get("displayName") or data.get("name") or "").strip()
+    if not display_name:
+        raise SolarViewError("INVALID_DISPLAY_NAME", status=400)
+    display_name = display_name[:ACCOUNT_MAX_DISPLAY_NAME_LENGTH]
+    phone_raw = str(data.get("phone") or "").strip()
+    if len(phone_raw) > ACCOUNT_MAX_PHONE_LENGTH:
+        raise SolarViewError("INVALID_PHONE", status=400)
+    now_text = _account_now_text(now)
+    user = {
+        "username": username,
+        "displayName": display_name,
+        "passwordHash": hash_account_password(password),
+        "active": True,
+        "phone": phone_raw or None,
+        "createdAt": now_text,
+        "updatedAt": now_text,
+        "lastLoginAt": None,
+    }
+    if supabase_configured():
+        try:
+            with _SOLARVIEW_LOCK:
+                if _supabase_solarview_user_get(username) is not None:
+                    raise SolarViewError("USER_EXISTS", status=409)
+                return _supabase_solarview_user_insert(user)
+        except SupabaseError as exc:
+            if not _solarview_missing_table(exc):
+                _supabase_log_failure("solarview_users.insert", exc)
+                if exc.status == 409:
+                    raise SolarViewError("USER_EXISTS", status=409) from None
+                raise SolarViewError("STORAGE_ERROR", status=503) from None
+            _solarview_log_fallback("solarview_users.insert", exc)
+    with _SOLARVIEW_LOCK:
+        path = get_solarview_users_file()
+        store = _solarview_store_load(path, "users")
+        users = store.setdefault("users", {})
+        if username in users:
+            raise SolarViewError("USER_EXISTS", status=409)
+        users[username] = user
+        store["version"] = 1
+        store["updatedAt"] = now_text
+        _solarview_store_save(path, store)
+    return dict(user)
+
+
+def _solarview_touch_login(key, now_text):
+    """lastLoginAt 기록(실패해도 로그인 자체는 막지 않는다). 갱신된 사용자 또는 None."""
+    if supabase_configured():
+        try:
+            with _SOLARVIEW_LOCK:
+                return _supabase_solarview_user_update(key, {"lastLoginAt": now_text})
+        except SupabaseError as exc:
+            if not _solarview_missing_table(exc):
+                _supabase_log_failure("solarview_users.login_update", exc)
+                return None
+            _solarview_log_fallback("solarview_users.login_update", exc)
+    with _SOLARVIEW_LOCK:
+        path = get_solarview_users_file()
+        store = _solarview_store_load(path, "users")
+        stored = store.get("users", {}).get(key)
+        if not isinstance(stored, dict):
+            return None
+        stored["lastLoginAt"] = now_text
+        store["version"] = 1
+        store["updatedAt"] = now_text
+        _solarview_store_save(path, store)
+        return dict(stored)
+
+
+def _solarview_b64encode(raw_bytes):
+    return _account_b64encode(raw_bytes)
+
+
+def _solarview_b64decode(text):
+    return _account_b64decode(text)
+
+
+def solarview_session_signature(secret, payload_b64):
+    message = (SOLARVIEW_SESSION_PREFIX + payload_b64).encode("ascii")
+    return hmac.new(str(secret).encode("utf-8"), message, hashlib.sha256).hexdigest()[:SOLARVIEW_SESSION_SIG_LENGTH].upper()
+
+
+def is_solarview_session_token(token):
+    return str(token or "").strip().startswith(SOLARVIEW_SESSION_PREFIX)
+
+
+def issue_solarview_session(username, secret, days=SOLARVIEW_SESSION_DAYS, now=None):
+    """sv_<b64payload>.<sig> 세션 토큰과 만료 시각 문자열을 돌려준다."""
+    moment = _as_kst(now)
+    expires_moment = moment + timedelta(days=int(days))
+    payload = {
+        "sub": normalize_account_username(username),
+        "iat": int(moment.timestamp()),
+        "exp": int(expires_moment.timestamp()),
+        "typ": "sv",
+    }
+    payload_b64 = _solarview_b64encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    sig = solarview_session_signature(secret, payload_b64)
+    token = "%s%s.%s" % (SOLARVIEW_SESSION_PREFIX, payload_b64, sig)
+    return token, expires_moment.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def parse_solarview_session(token, secret, now=None):
+    """(payload, error_code). 서명·만료가 맞으면 error_code None."""
+    text = str(token or "").strip()
+    if not text:
+        return None, "SESSION_REQUIRED"
+    if not text.startswith(SOLARVIEW_SESSION_PREFIX):
+        return None, "SESSION_INVALID"
+    body_part = text[len(SOLARVIEW_SESSION_PREFIX):]
+    if "." not in body_part:
+        return None, "SESSION_INVALID"
+    payload_b64, sig = body_part.rsplit(".", 1)
+    if not payload_b64 or len(sig) != SOLARVIEW_SESSION_SIG_LENGTH:
+        return None, "SESSION_INVALID"
+    expected = solarview_session_signature(secret, payload_b64)
+    if not hmac.compare_digest(sig.upper(), expected):
+        return None, "SESSION_INVALID"
+    try:
+        payload = json.loads(_solarview_b64decode(payload_b64).decode("utf-8"))
+    except (ValueError, TypeError, UnicodeError):
+        return None, "SESSION_INVALID"
+    if not isinstance(payload, dict) or not isinstance(payload.get("sub"), str):
+        return None, "SESSION_INVALID"
+    if payload.get("typ") != "sv":
+        return None, "SESSION_INVALID"
+    exp = payload.get("exp")
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+        return None, "SESSION_INVALID"
+    if _as_kst(now).timestamp() >= float(exp):
+        return None, "SESSION_EXPIRED"
+    return payload, None
+
+
+def verify_solarview_session(token, secret=None, now=None):
+    """솔라뷰 세션만 확인한다(설계 앱 이용 토큰·acct_ 세션은 거부). (status, payload_or_info, user)"""
+    secret = get_token_secret() if secret is None else secret
+    if not secret:
+        return 503, {
+            "ok": False,
+            "error": "TOKEN_SECRET_MISSING",
+            "message": "TOKEN_SECRET 환경변수가 설정되지 않았습니다.",
+        }, None
+    payload, error_code = parse_solarview_session(token, secret, now=now)
+    if error_code:
+        return 401, solarview_error_payload(error_code), None
+    username = normalize_account_username(payload.get("sub"))
+    user = None
+    if is_valid_account_username(username):
+        try:
+            user = get_solarview_user(username)
+        except SolarViewError as exc:
+            return exc.status, solarview_error_payload(exc.code), None
+    if user is None:
+        return 401, solarview_error_payload("SESSION_INVALID"), None
+    if not bool(user.get("active", True)):
+        return 403, solarview_error_payload("USER_INACTIVE"), user
+    info = solarview_public_info(user)
+    info["ok"] = True
+    info["sessionExpiresAt"] = datetime.fromtimestamp(float(payload["exp"]), KST).strftime("%Y-%m-%d %H:%M:%S")
+    return 200, info, user
+
+
+def solarview_login(username, password, secret):
+    """아이디·비밀번호 검증 → sv_ 세션 토큰 발급. 실패 시 SolarViewError."""
+    key = normalize_account_username(username)
+    user = get_solarview_user(key) if is_valid_account_username(key) else None
+    if user is None:
+        # 없는 아이디도 비슷한 시간이 걸리도록 더미 해시를 계산한다.
+        hash_account_password(str(password or ""))
+        raise SolarViewError("INVALID_CREDENTIALS", status=401)
+    if not verify_account_password(str(password or ""), user.get("passwordHash")):
+        raise SolarViewError("INVALID_CREDENTIALS", status=401)
+    if not bool(user.get("active", True)):
+        raise SolarViewError("USER_INACTIVE", status=403)
+    now_text = _account_now_text()
+    updated = _solarview_touch_login(key, now_text)
+    if isinstance(updated, dict):
+        user = updated
+    else:
+        user = dict(user, lastLoginAt=now_text)
+    session_token, session_expires = issue_solarview_session(key, secret)
+    info = solarview_public_info(user)
+    info["ok"] = True
+    info["sessionToken"] = session_token
+    info["sessionExpiresAt"] = session_expires
+    return info
+
+
+def solarview_parse_active(value):
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on", "y", "활성"):
+        return True
+    if text in ("0", "false", "no", "off", "n", "비활성"):
+        return False
+    raise SolarViewError("INVALID_REQUEST", "active 값은 true 또는 false 여야 합니다.", 400)
+
+
+def solarview_set_active(username, active):
+    key = normalize_account_username(username)
+    if not key:
+        raise SolarViewError("INVALID_REQUEST", "아이디(username)를 입력해주세요.", 400)
+    now_text = _account_now_text()
+    if supabase_configured():
+        try:
+            with _SOLARVIEW_LOCK:
+                current = _supabase_solarview_user_get(key)
+                if not isinstance(current, dict):
+                    raise SolarViewError("USER_NOT_FOUND", status=404)
+                saved = _supabase_solarview_user_update(key, {"active": active, "updatedAt": now_text})
+        except SupabaseError as exc:
+            if not _solarview_missing_table(exc):
+                _supabase_log_failure("solarview_users.update", exc)
+                raise SolarViewError("STORAGE_ERROR", status=503) from None
+            _solarview_log_fallback("solarview_users.update", exc)
+        else:
+            merged = dict(current)
+            merged["active"] = active
+            merged["updatedAt"] = now_text
+            return saved if isinstance(saved, dict) else merged
+    with _SOLARVIEW_LOCK:
+        path = get_solarview_users_file()
+        store = _solarview_store_load(path, "users")
+        user = store.get("users", {}).get(key)
+        if not isinstance(user, dict):
+            raise SolarViewError("USER_NOT_FOUND", status=404)
+        user["active"] = active
+        user["updatedAt"] = now_text
+        store["version"] = 1
+        store["updatedAt"] = now_text
+        _solarview_store_save(path, store)
+        return dict(user)
+
+
+def _solarview_sites_file_load(key):
+    with _SOLARVIEW_LOCK:
+        store = _solarview_store_load(get_solarview_sites_file(), "sites")
+        sites = store.get("sites", {}).get(key, [])
+    return sites if isinstance(sites, list) else []
+
+
+def _solarview_sites_file_save(key, sites):
+    with _SOLARVIEW_LOCK:
+        path = get_solarview_sites_file()
+        store = _solarview_store_load(path, "sites")
+        store.setdefault("sites", {})[key] = sites
+        store["version"] = 1
+        store["updatedAt"] = now_kst().strftime("%Y-%m-%d %H:%M:%S")
+        _solarview_store_save(path, store)
+
+
+def solarview_sites_list(username):
+    key = normalize_account_username(username)
+    if supabase_configured():
+        try:
+            sites = _supabase_solarview_sites_get(key)
+        except SupabaseError as exc:
+            if not _solarview_missing_table(exc):
+                _supabase_log_failure("solarview_sites.get", exc)
+                raise SolarViewError("STORAGE_ERROR", status=503) from None
+            _solarview_log_fallback("solarview_sites.get", exc)
+        else:
+            return _inverter_sites_public_list(sites)
+    return _inverter_sites_public_list(_solarview_sites_file_load(key))
+
+
+def solarview_sites_save(username, raw_sites):
+    if not isinstance(raw_sites, list):
+        raise SolarViewError("INVALID_REQUEST", "sites는 배열이어야 합니다.", 400)
+    if len(raw_sites) > INVERTER_MAX_SITES:
+        raise SolarViewError("TOO_MANY_SITES", "발전소는 최대 %d개까지 등록할 수 있습니다." % INVERTER_MAX_SITES, 400)
+    cleaned = []
+    seen_ids = set()
+    for raw in raw_sites:
+        site = sanitize_inverter_site(raw)
+        if site["id"] in seen_ids:
+            site["id"] = "site-" + secrets.token_hex(4)
+        seen_ids.add(site["id"])
+        cleaned.append(site)
+    key = normalize_account_username(username)
+    if supabase_configured():
+        try:
+            _supabase_solarview_sites_put(key, cleaned)
+        except SupabaseError as exc:
+            if not _solarview_missing_table(exc):
+                _supabase_log_failure("solarview_sites.save", exc)
+                raise SolarViewError("STORAGE_ERROR", status=503) from None
+            _solarview_log_fallback("solarview_sites.save", exc)
+        else:
+            return cleaned
+    _solarview_sites_file_save(key, cleaned)
+    return cleaned
+
+
+def solarview_site_upsert(username, raw_site):
+    """발전소 1개 추가·수정(id가 있으면 그 항목 교체, 없으면 새로 추가)."""
+    if not isinstance(raw_site, dict):
+        raise SolarViewError("INVALID_SITE", "발전소 항목이 올바르지 않습니다.", 400)
+    key = normalize_account_username(username)
+    current = solarview_sites_list(key)
+    site = sanitize_inverter_site(raw_site)
+    raw_id = str(raw_site.get("id") or "").strip()
+    updated = False
+    out = []
+    for item in current:
+        if raw_id and item.get("id") == raw_id:
+            merged = dict(item)
+            merged.update(site)
+            merged["id"] = raw_id
+            out.append(merged)
+            updated = True
+        else:
+            out.append(item)
+    if not updated:
+        out.append(site)
+    return solarview_sites_save(key, out)
+
+
+def solarview_site_delete(username, site_id):
+    key = normalize_account_username(username)
+    target = str(site_id or "").strip()
+    if not target:
+        raise SolarViewError("INVALID_REQUEST", "삭제할 발전소 ID(id)를 입력해주세요.", 400)
+    current = solarview_sites_list(key)
+    remaining = [item for item in current if item.get("id") != target]
+    if len(remaining) == len(current):
+        raise SolarViewError("SITE_NOT_FOUND", "해당 발전소를 찾을 수 없습니다.", 404)
+    return solarview_sites_save(key, remaining)
+
+
+def solarview_site_counts():
+    """관리자 화면용 — 사용자별 등록 발전소 수 {username: count}."""
+    if supabase_configured():
+        try:
+            all_sites = _supabase_solarview_sites_all()
+        except SupabaseError as exc:
+            if not _solarview_missing_table(exc):
+                _supabase_log_failure("solarview_sites.list", exc)
+                return {}
+            _solarview_log_fallback("solarview_sites.list", exc)
+        else:
+            return {name: len(sites) for name, sites in all_sites.items()}
+    with _SOLARVIEW_LOCK:
+        store = _solarview_store_load(get_solarview_sites_file(), "sites")
+        return {name: len(sites) for name, sites in store.get("sites", {}).items() if isinstance(sites, list)}
 
 
 # ---------------------------------------------------------------------------
@@ -4537,6 +5688,1422 @@ def get_market_solar_hours(lat, lon, force=False):
 # HTTP 핸들러
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# 솔라뷰(SolarView) 전용 반응형 웹 앱 — GET /monitor
+#
+#  · 외부 CDN·외부 폰트 없이 server.py 가 직접 서빙하는 한국어 단일 HTML/CSS/JS.
+#  · 로그인·회원가입 → 내 발전소 목록(추가·수정·삭제, KACO WMS · SMA WebBox ·
+#    HD현대 H125 · 금비전자 / REMS) → 실시간 대시보드(KPI·상태·상세요소·고장·raw HEX).
+#  · 모든 사용자 데이터는 textContent 로만 출력해 XSS 를 막고, 비밀번호는 저장하지 않는다.
+# ---------------------------------------------------------------------------
+
+SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#08131f">
+<title>솔라뷰 (SolarView) — 아인에너지 태양광 모니터링</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #08131f;
+    --bg-soft: #0d1d2e;
+    --card: #12253a;
+    --card-2: #162c44;
+    --line: rgba(255, 255, 255, 0.09);
+    --line-strong: rgba(255, 255, 255, 0.16);
+    --text: #e8f1fb;
+    --text-sub: #9fb3c8;
+    --text-dim: #7c93a9;
+    --accent: #ffc45a;
+    --accent-2: #f0a933;
+    --blue: #4aa3ff;
+    --green: #57d98b;
+    --red: #ff7a7a;
+    --radius: 16px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+    background: radial-gradient(1100px 600px at 85% -10%, rgba(74, 163, 255, 0.14), transparent 60%),
+                radial-gradient(900px 500px at -10% 110%, rgba(255, 196, 90, 0.10), transparent 55%),
+                var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
+  }
+  .hidden { display: none !important; }
+  button, input, select { font-family: inherit; }
+  button { cursor: pointer; }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    border: 1px solid var(--line-strong); border-radius: 11px;
+    background: var(--card-2); color: var(--text);
+    font-size: 14px; font-weight: 700; padding: 10px 14px;
+    transition: background 0.15s ease, border-color 0.15s ease, transform 0.05s ease;
+  }
+  .btn:hover { background: #1d3a59; }
+  .btn:active { transform: translateY(1px); }
+  .btn:disabled { opacity: 0.55; cursor: default; }
+  .btn.primary { background: linear-gradient(135deg, var(--accent), var(--accent-2)); border-color: transparent; color: #1d1503; }
+  .btn.primary:hover { filter: brightness(1.06); }
+  .btn.ghost { background: transparent; }
+  .btn.small { padding: 8px 11px; font-size: 13px; }
+  .btn.danger { border-color: rgba(255, 122, 122, 0.45); color: #ffb3b3; background: rgba(255, 122, 122, 0.08); }
+  .btn.danger:hover { background: rgba(255, 122, 122, 0.18); }
+  .btn.block { width: 100%; }
+  .icon-btn { background: transparent; border: none; color: var(--text-sub); font-size: 15px; padding: 5px 7px; border-radius: 8px; line-height: 1; }
+  .icon-btn:hover { background: rgba(255, 255, 255, 0.08); color: var(--text); }
+  input, select {
+    width: 100%; height: 44px; padding: 0 12px; border-radius: 11px;
+    border: 1px solid var(--line-strong); background: #0a1929; color: var(--text);
+    font-size: 15px; outline: none;
+  }
+  input:focus, select:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(74, 163, 255, 0.2); }
+  label { display: block; font-size: 12.5px; color: var(--text-sub); margin: 12px 0 6px; font-weight: 600; }
+  .message { font-size: 13.5px; min-height: 20px; margin-top: 12px; white-space: pre-line; line-height: 1.5; }
+  .message.error { color: #ff9c9c; }
+  .message.ok { color: #86e3a7; }
+  .message.info { color: var(--text-sub); }
+  .brand { display: flex; align-items: baseline; gap: 8px; font-weight: 800; letter-spacing: -0.2px; }
+  .brand b { font-size: 26px; }
+  .brand-sub { font-size: 12px; letter-spacing: 1.5px; text-transform: uppercase; color: var(--accent); font-weight: 700; }
+  .brand.small b { font-size: 20px; }
+
+  /* ---------- 로그인 화면 ---------- */
+  .auth-view { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 28px 16px; }
+  .auth-card {
+    width: 100%; max-width: 420px; background: rgba(18, 37, 58, 0.92);
+    border: 1px solid var(--line); border-radius: 22px; padding: 28px 24px 22px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+  }
+  .auth-card .brand b { font-size: 30px; }
+  .brand-desc { margin: 6px 0 18px; color: var(--text-sub); font-size: 13.5px; }
+  .auth-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; background: #0a1929; border: 1px solid var(--line); border-radius: 12px; padding: 4px; }
+  .tab { border: none; border-radius: 9px; background: transparent; color: var(--text-sub); font-size: 14px; font-weight: 700; padding: 9px 0; }
+  .tab.active { background: var(--card-2); color: var(--text); box-shadow: 0 4px 10px rgba(0, 0, 0, 0.25); }
+  .auth-form .btn { margin-top: 18px; height: 46px; }
+  .auth-note { margin: 16px 0 0; font-size: 12px; color: var(--text-dim); line-height: 1.6; }
+
+  /* ---------- 앱 화면 ---------- */
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 14px 22px; border-bottom: 1px solid var(--line);
+    background: rgba(8, 19, 31, 0.86); backdrop-filter: blur(10px);
+    position: sticky; top: 0; z-index: 10;
+  }
+  .topbar-right { display: flex; align-items: center; gap: 10px; }
+  .user-label { font-size: 13px; color: var(--text-sub); }
+  .layout { display: grid; grid-template-columns: 330px minmax(0, 1fr); gap: 18px; padding: 18px 22px 40px; max-width: 1500px; margin: 0 auto; align-items: start; }
+  .sidebar {
+    background: rgba(18, 37, 58, 0.72); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 14px; position: sticky; top: 82px; max-height: calc(100vh - 104px); display: flex; flex-direction: column;
+  }
+  .sidebar-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+  .sidebar-head h2 { font-size: 15px; margin: 0; letter-spacing: 0.1px; }
+  .site-list { display: flex; flex-direction: column; gap: 8px; overflow-y: auto; padding-right: 2px; }
+  .site-item {
+    width: 100%; text-align: left; background: var(--bg-soft); border: 1px solid var(--line);
+    border-radius: 13px; padding: 11px 12px; color: var(--text); display: flex; align-items: center; gap: 10px;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  .site-item:hover { border-color: var(--line-strong); background: #10263c; }
+  .site-item.active { border-color: var(--accent); background: rgba(255, 196, 90, 0.08); }
+  .site-item-main { flex: 1; min-width: 0; background: transparent; border: none; color: inherit; text-align: left; padding: 0; }
+  .site-item-name { font-size: 14px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .site-item-sub { font-size: 11.5px; color: var(--text-dim); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .site-item-actions { display: flex; gap: 2px; flex: 0 0 auto; }
+  .empty { color: var(--text-dim); font-size: 13px; line-height: 1.6; padding: 18px 6px; text-align: center; }
+
+  .main { min-width: 0; }
+  .dash-empty { text-align: center; padding: 70px 16px; color: var(--text-sub); }
+  .dash-empty-icon { font-size: 46px; margin-bottom: 10px; }
+  .dash-empty h3 { margin: 0 0 8px; font-size: 18px; color: var(--text); }
+  .dash-empty p { margin: 0; font-size: 13.5px; line-height: 1.65; }
+
+  .dashboard { display: flex; flex-direction: column; gap: 14px; }
+  .dash-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .dash-title h2 { margin: 0; font-size: 22px; letter-spacing: -0.2px; }
+  .dash-meta { font-size: 12.5px; color: var(--text-dim); margin-top: 5px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .badge { display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 700; background: rgba(255, 255, 255, 0.08); color: var(--text-sub); }
+  .badge.good { background: rgba(87, 217, 139, 0.16); color: #7fe4a6; }
+  .badge.warn { background: rgba(255, 196, 90, 0.16); color: var(--accent); }
+  .badge.bad { background: rgba(255, 122, 122, 0.18); color: #ff9c9c; }
+  .dash-actions { display: flex; align-items: center; gap: 10px; }
+  .updated { font-size: 12px; color: var(--text-dim); }
+
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  .kpi { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 15px 16px; box-shadow: 0 10px 26px rgba(0, 0, 0, 0.22); }
+  .kpi-label { font-size: 12px; color: var(--text-dim); font-weight: 600; }
+  .kpi-value { font-size: 25px; font-weight: 800; margin-top: 6px; line-height: 1.2; letter-spacing: -0.4px; }
+  .kpi-value.good { color: #7fe4a6; }
+  .kpi-value.warn { color: var(--accent); }
+  .kpi-value.bad { color: #ff9c9c; }
+  .kpi-sub { font-size: 11.5px; color: var(--text-dim); margin-top: 5px; line-height: 1.45; min-height: 16px; }
+
+  .fault-banner { background: rgba(255, 122, 122, 0.12); border: 1px solid rgba(255, 122, 122, 0.4); color: #ffbcbc; border-radius: 13px; padding: 12px 14px; font-size: 13.5px; line-height: 1.55; font-weight: 600; }
+  .fault-banner.warn { background: rgba(255, 196, 90, 0.1); border-color: rgba(255, 196, 90, 0.4); color: #ffe1a8; }
+
+  .panel { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; box-shadow: 0 10px 26px rgba(0, 0, 0, 0.22); }
+  .panel h3 { margin: 0 0 10px; font-size: 14px; color: #dbe9f8; }
+  .panel h3 .hint { font-weight: 400; font-size: 11.5px; color: var(--text-dim); }
+  .detail-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 9px; }
+  .detail-item { background: var(--bg-soft); border: 1px solid var(--line); border-radius: 11px; padding: 10px 12px; }
+  .detail-label { font-size: 11.5px; color: var(--text-dim); }
+  .detail-value { font-size: 15px; font-weight: 700; margin-top: 4px; word-break: break-word; }
+  .detail-sub { font-size: 11px; color: var(--text-dim); margin-top: 3px; }
+  .device-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 10px; }
+  .device-card { background: var(--bg-soft); border: 1px solid var(--line); border-radius: 12px; padding: 12px 13px; }
+  .device-name { font-size: 13.5px; font-weight: 800; margin-bottom: 8px; display: flex; justify-content: space-between; gap: 8px; align-items: center; }
+  .device-row { display: flex; justify-content: space-between; gap: 10px; font-size: 12.5px; padding: 3px 0; border-bottom: 1px dashed rgba(255, 255, 255, 0.06); }
+  .device-row:last-child { border-bottom: none; }
+  .device-row span:first-child { color: var(--text-dim); }
+  .device-row span:last-child { font-weight: 600; text-align: right; }
+  .raw-log { margin: 0; background: #071220; border: 1px solid var(--line); border-radius: 11px; padding: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; color: #b9d3ea; white-space: pre-wrap; word-break: break-all; max-height: 260px; overflow: auto; line-height: 1.55; }
+
+  /* ---------- 모달 ---------- */
+  .modal { position: fixed; inset: 0; background: rgba(2, 8, 15, 0.7); display: flex; align-items: center; justify-content: center; padding: 18px; z-index: 50; }
+  .modal-card { width: 100%; max-width: 480px; max-height: 92vh; overflow-y: auto; background: #12253a; border: 1px solid var(--line-strong); border-radius: 20px; padding: 20px 20px 18px; box-shadow: 0 30px 70px rgba(0, 0, 0, 0.55); }
+  .modal-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+  .modal-head h3 { margin: 0; font-size: 18px; }
+  .form-row { display: flex; gap: 10px; }
+  .form-row .grow { flex: 1; min-width: 0; }
+  .form-row .port { width: 110px; flex: 0 0 auto; }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+  .field.hidden { display: none; }
+
+  @media (max-width: 980px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 860px) {
+    .topbar { padding: 12px 14px; }
+    .layout { grid-template-columns: 1fr; padding: 14px 14px 34px; gap: 14px; }
+    .sidebar { position: static; max-height: none; }
+    .site-list { flex-direction: row; overflow-x: auto; padding-bottom: 4px; }
+    .site-item { min-width: 220px; flex: 0 0 auto; }
+    .dash-head { align-items: flex-start; }
+    .dash-actions { width: 100%; justify-content: space-between; }
+    .kpi-value { font-size: 21px; }
+    .user-label { max-width: 110px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  }
+  @media (max-width: 480px) {
+    .kpi-grid { grid-template-columns: 1fr 1fr; gap: 9px; }
+    .kpi { padding: 12px 13px; }
+    .kpi-value { font-size: 19px; }
+    .form-row { flex-direction: column; }
+    .form-row .port { width: 100%; }
+  }
+</style>
+</head>
+<body>
+<div id="authView" class="auth-view">
+  <div class="auth-card">
+    <div class="brand"><b>☀️ 솔라뷰</b><span class="brand-sub">SolarView</span></div>
+    <p class="brand-desc">아인에너지 태양광 모니터링</p>
+    <div class="auth-tabs">
+      <button type="button" id="tabLogin" class="tab active">로그인</button>
+      <button type="button" id="tabSignup" class="tab">회원가입</button>
+    </div>
+    <form id="loginForm" class="auth-form" autocomplete="on">
+      <label for="loginUsername">아이디</label>
+      <input id="loginUsername" name="username" autocomplete="username" placeholder="영문 소문자·숫자 3~32자" autocapitalize="none">
+      <label for="loginPassword">비밀번호</label>
+      <input id="loginPassword" name="password" type="password" autocomplete="current-password" placeholder="비밀번호">
+      <button type="submit" id="loginButton" class="btn primary block">로그인</button>
+    </form>
+    <form id="signupForm" class="auth-form hidden" autocomplete="off">
+      <label for="signupUsername">아이디</label>
+      <input id="signupUsername" name="username" autocomplete="username" placeholder="영문 소문자·숫자·_·-·. 3~32자" autocapitalize="none">
+      <label for="signupName">이름</label>
+      <input id="signupName" name="name" placeholder="예: 홍길동" maxlength="60">
+      <label for="signupPhone">연락처 (선택)</label>
+      <input id="signupPhone" name="phone" placeholder="예: 010-1234-5678" maxlength="30" inputmode="tel">
+      <label for="signupPassword">비밀번호</label>
+      <input id="signupPassword" name="password" type="password" autocomplete="new-password" placeholder="6자 이상">
+      <label for="signupPassword2">비밀번호 확인</label>
+      <input id="signupPassword2" name="password2" type="password" autocomplete="new-password" placeholder="비밀번호 다시 입력">
+      <button type="submit" id="signupButton" class="btn primary block">회원가입</button>
+    </form>
+    <div id="authMessage" class="message"></div>
+    <p class="auth-note">솔라뷰 웹과 모바일 앱에서 같은 계정으로 로그인합니다.<br>설계 앱(솔라디자인솔루션) 계정과는 별도로 관리됩니다.</p>
+  </div>
+</div>
+
+<div id="appView" class="app-view hidden">
+  <header class="topbar">
+    <div class="brand small"><b>☀️ 솔라뷰</b><span class="brand-sub">SolarView</span></div>
+    <div class="topbar-right">
+      <span id="userLabel" class="user-label"></span>
+      <button type="button" id="logoutButton" class="btn ghost small">로그아웃</button>
+    </div>
+  </header>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="sidebar-head">
+        <h2>내 발전소</h2>
+        <button type="button" id="addSiteButton" class="btn primary small">+ 발전소 추가</button>
+      </div>
+      <div id="siteList" class="site-list"></div>
+      <div id="siteEmpty" class="empty hidden">등록된 발전소가 없습니다.<br>발전소를 추가해 실시간 모니터링을 시작하세요.</div>
+    </aside>
+    <main class="main">
+      <div id="dashEmpty" class="dash-empty">
+        <div class="dash-empty-icon">☀️</div>
+        <h3>발전소를 선택하세요</h3>
+        <p>왼쪽 목록에서 발전소를 선택하거나 새 발전소를 추가하면<br>실시간 발전 현황을 볼 수 있습니다.</p>
+      </div>
+      <section id="dashboard" class="dashboard hidden">
+        <div class="dash-head">
+          <div class="dash-title">
+            <h2 id="dashSiteName"></h2>
+            <div class="dash-meta"><span id="dashSiteType" class="badge"></span><span id="dashSiteMeta"></span></div>
+          </div>
+          <div class="dash-actions">
+            <span id="dashUpdated" class="updated"></span>
+            <button type="button" id="refreshButton" class="btn primary">↻ 새로고침</button>
+          </div>
+        </div>
+        <div id="dashMessage" class="message"></div>
+        <div class="kpi-grid">
+          <div class="kpi"><div class="kpi-label">현재 출력</div><div class="kpi-value" id="kpiPower">—</div><div class="kpi-sub" id="kpiPowerSub"></div></div>
+          <div class="kpi"><div class="kpi-label">금일 발전량</div><div class="kpi-value" id="kpiToday">—</div><div class="kpi-sub" id="kpiTodaySub"></div></div>
+          <div class="kpi"><div class="kpi-label">누적 발전량</div><div class="kpi-value" id="kpiTotal">—</div><div class="kpi-sub" id="kpiTotalSub"></div></div>
+          <div class="kpi"><div class="kpi-label">상태</div><div class="kpi-value" id="kpiStatus">—</div><div class="kpi-sub" id="kpiStatusSub"></div></div>
+        </div>
+        <div id="faultBanner" class="fault-banner hidden"></div>
+        <div id="detailArea" class="detail-area"></div>
+        <div class="panel raw-panel">
+          <h3>진단 · raw HEX 로그</h3>
+          <pre id="rawLog" class="raw-log">—</pre>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<div id="siteModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="siteModalTitle">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3 id="siteModalTitle">발전소 추가</h3>
+      <button type="button" id="siteModalClose" class="icon-btn" aria-label="닫기">✕</button>
+    </div>
+    <form id="siteForm" autocomplete="off">
+      <label for="siteName">발전소 이름</label>
+      <input id="siteName" placeholder="예: 봉암태양광" maxlength="60">
+      <label for="siteType">인버터 종류</label>
+      <select id="siteType">
+        <option value="kaco_wms">KACO WMS</option>
+        <option value="sma_webbox">SMA WebBox</option>
+        <option value="hyundaiChint">HD현대 H125 (Chint CPS)</option>
+        <option value="rems">금비전자 / REMS</option>
+      </select>
+      <div class="form-row">
+        <div class="grow">
+          <label for="siteHost">호스트 (DDNS 또는 공인 IP)</label>
+          <input id="siteHost" placeholder="예: myhome.iptime.org" autocapitalize="none">
+        </div>
+        <div class="port">
+          <label for="sitePort">포트</label>
+          <input id="sitePort" inputmode="numeric" placeholder="자동">
+        </div>
+      </div>
+      <div id="fieldSmaPassword" class="field hidden">
+        <label for="sitePassword">WebBox 비밀번호 (선택)</label>
+        <input id="sitePassword" type="password" autocomplete="new-password" placeholder="비밀번호">
+      </div>
+      <div id="fieldChint" class="hidden">
+        <div class="form-row">
+          <div class="grow">
+            <label for="siteUnitIdChint">Unit ID (1~247)</label>
+            <input id="siteUnitIdChint" inputmode="numeric" placeholder="기본 1">
+          </div>
+          <div class="grow">
+            <label for="siteTransport">전송 방식</label>
+            <select id="siteTransport">
+              <option value="rtuOverTcp">RTU over TCP</option>
+              <option value="modbusTcp">Modbus TCP</option>
+            </select>
+          </div>
+        </div>
+        <label for="siteModel">모델 메모 (선택)</label>
+        <input id="siteModel" placeholder="예: HD현대 H125 (HPC-125HL-V2-OU)" maxlength="60">
+      </div>
+      <div id="fieldRems" class="field hidden">
+        <label for="siteUnitIdRems">국번 (Station ID, 1~255)</label>
+        <input id="siteUnitIdRems" inputmode="numeric" placeholder="기본 1">
+      </div>
+      <div id="siteFormMessage" class="message"></div>
+      <div class="modal-actions">
+        <button type="button" id="siteCancelButton" class="btn ghost">취소</button>
+        <button type="submit" id="siteSaveButton" class="btn primary">저장</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var TOKEN_KEY = 'solarview_session_v1';
+  var REMS_DAILY_KEY = 'solarview_rems_daily_v1';
+  var TYPE_LABELS = {
+    kaco_wms: 'KACO WMS',
+    sma_webbox: 'SMA WebBox',
+    hyundaiChint: 'HD현대 H125',
+    rems: '금비전자 / REMS'
+  };
+  var TYPE_DEFAULT_PORT = { kaco_wms: 81, sma_webbox: 80, hyundaiChint: 502, rems: 8234 };
+
+  var state = {
+    token: '',
+    user: null,
+    sites: [],
+    activeSiteId: '',
+    editingSiteId: '',
+    loading: false,
+    requestSeq: 0,
+    modalTypePrev: 'kaco_wms'
+  };
+
+  function $(id) { return document.getElementById(id); }
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) { node.className = className; }
+    if (text !== undefined && text !== null) { node.textContent = String(text); }
+    return node;
+  }
+
+  function clear(node) {
+    while (node && node.firstChild) { node.removeChild(node.firstChild); }
+  }
+
+  function show(node, visible) {
+    if (!node) { return; }
+    if (visible) { node.classList.remove('hidden'); } else { node.classList.add('hidden'); }
+  }
+
+  function setMessage(node, text, kind) {
+    if (!node) { return; }
+    node.textContent = text || '';
+    node.className = 'message' + (kind ? ' ' + kind : '');
+  }
+
+  function isNum(v) { return v !== null && v !== undefined && v !== '' && isFinite(Number(v)); }
+
+  function fmt(v, digits) {
+    if (!isNum(v)) { return '—'; }
+    var d = (digits === undefined) ? 1 : digits;
+    return Number(v).toLocaleString('ko-KR', { minimumFractionDigits: d, maximumFractionDigits: d });
+  }
+
+  function fmtKwh(kwh, digits) {
+    if (!isNum(kwh)) { return '— kWh'; }
+    var d = (digits === undefined) ? 1 : digits;
+    if (Number(kwh) >= 1000) { return fmt(Number(kwh) / 1000, Math.max(d, 1)) + ' MWh'; }
+    return fmt(kwh, d) + ' kWh';
+  }
+
+  function kstDateString() {
+    var now = new Date();
+    var kst = new Date(now.getTime() + (9 * 60 * 60 * 1000));
+    return kst.toISOString().slice(0, 10);
+  }
+
+  function kstTimeString() {
+    var now = new Date();
+    var kst = new Date(now.getTime() + (9 * 60 * 60 * 1000));
+    return kst.toISOString().slice(11, 19);
+  }
+
+  /* ---------------------------- API ---------------------------- */
+
+  function ApiError(status, code, message) {
+    this.status = status;
+    this.code = code;
+    this.message = message;
+  }
+
+  async function api(path, options) {
+    options = options || {};
+    var headers = { 'Accept': 'application/json' };
+    if (options.body !== undefined) { headers['Content-Type'] = 'application/json'; }
+    if (state.token) { headers['X-App-Token'] = state.token; }
+    var response;
+    try {
+      response = await fetch(path, {
+        method: options.method || 'GET',
+        headers: headers,
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        cache: 'no-store'
+      });
+    } catch (e) {
+      throw new ApiError(0, 'NETWORK', '서버에 연결하지 못했습니다. 잠시 후 다시 시도해주세요.');
+    }
+    var data = {};
+    try { data = await response.json(); } catch (e) { data = {}; }
+    if (!response.ok || data.ok === false) {
+      var code = data.error || ('HTTP_' + response.status);
+      var message = data.message || ('요청을 처리하지 못했습니다 (' + response.status + ')');
+      var err = new ApiError(response.status, code, message);
+      if (state.token && (response.status === 401 || (response.status === 403 && code === 'USER_INACTIVE'))) {
+        handleSessionInvalid(message);
+      }
+      throw err;
+    }
+    return data;
+  }
+
+  /* ---------------------------- 인증 ---------------------------- */
+
+  function saveToken(token) {
+    state.token = token || '';
+    try {
+      if (token) { localStorage.setItem(TOKEN_KEY, token); } else { localStorage.removeItem(TOKEN_KEY); }
+    } catch (e) { /* 저장소 사용 불가 시 메모리에만 유지 */ }
+  }
+
+  function loadToken() {
+    try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; }
+  }
+
+  function showAuth(message, kind) {
+    show($('appView'), false);
+    show($('authView'), true);
+    setMessage($('authMessage'), message || '', kind || '');
+  }
+
+  function showApp() {
+    show($('authView'), false);
+    show($('appView'), true);
+    var label = (state.user && state.user.displayName) ? state.user.displayName : '';
+    if (state.user && state.user.username) {
+      label += (label ? ' (' + state.user.username + ')' : state.user.username);
+    }
+    $('userLabel').textContent = label;
+  }
+
+  function handleSessionInvalid(message) {
+    saveToken('');
+    state.user = null;
+    state.sites = [];
+    state.activeSiteId = '';
+    showAuth(message || '로그인 세션이 만료되었습니다. 다시 로그인해주세요.', 'error');
+  }
+
+  function switchAuthTab(mode) {
+    var isLogin = (mode === 'login');
+    $('tabLogin').classList.toggle('active', isLogin);
+    $('tabSignup').classList.toggle('active', !isLogin);
+    show($('loginForm'), isLogin);
+    show($('signupForm'), !isLogin);
+    setMessage($('authMessage'), '', '');
+  }
+
+  async function doLogin(username, password) {
+    var data = await api('/api/solarview/auth/login', {
+      method: 'POST',
+      body: { username: username, password: password }
+    });
+    saveToken(data.sessionToken || '');
+    state.user = data;
+    showApp();
+    await loadSites(true);
+  }
+
+  $('tabLogin').addEventListener('click', function () { switchAuthTab('login'); });
+  $('tabSignup').addEventListener('click', function () { switchAuthTab('signup'); });
+
+  $('loginForm').addEventListener('submit', async function (event) {
+    event.preventDefault();
+    var username = ($('loginUsername').value || '').trim().toLowerCase();
+    var password = $('loginPassword').value || '';
+    if (!username || !password) {
+      setMessage($('authMessage'), '아이디와 비밀번호를 입력하세요.', 'error');
+      return;
+    }
+    $('loginButton').disabled = true;
+    setMessage($('authMessage'), '로그인 중...', 'info');
+    try {
+      await doLogin(username, password);
+      $('loginPassword').value = '';
+      setMessage($('authMessage'), '', '');
+    } catch (e) {
+      setMessage($('authMessage'), e.message || '로그인하지 못했습니다.', 'error');
+    } finally {
+      $('loginButton').disabled = false;
+    }
+  });
+
+  $('signupForm').addEventListener('submit', async function (event) {
+    event.preventDefault();
+    var username = ($('signupUsername').value || '').trim().toLowerCase();
+    var name = ($('signupName').value || '').trim();
+    var phone = ($('signupPhone').value || '').trim();
+    var password = $('signupPassword').value || '';
+    var password2 = $('signupPassword2').value || '';
+    if (!/^[a-z0-9_.-]{3,32}$/.test(username)) {
+      setMessage($('authMessage'), '아이디는 영문 소문자·숫자·_·-·. 로 된 3~32자여야 합니다.', 'error');
+      return;
+    }
+    if (!name) {
+      setMessage($('authMessage'), '이름을 입력하세요.', 'error');
+      return;
+    }
+    if (password.length < 6) {
+      setMessage($('authMessage'), '비밀번호는 6자 이상이어야 합니다.', 'error');
+      return;
+    }
+    if (password !== password2) {
+      setMessage($('authMessage'), '비밀번호가 서로 다릅니다.', 'error');
+      return;
+    }
+    $('signupButton').disabled = true;
+    setMessage($('authMessage'), '가입 중...', 'info');
+    try {
+      await api('/api/solarview/auth/signup', {
+        method: 'POST',
+        body: { username: username, password: password, name: name, phone: phone }
+      });
+      $('signupPassword').value = '';
+      $('signupPassword2').value = '';
+      setMessage($('authMessage'), '가입이 완료되었습니다. 로그인합니다...', 'ok');
+      await doLogin(username, password);
+      $('signupUsername').value = '';
+      $('signupName').value = '';
+      $('signupPhone').value = '';
+      switchAuthTab('login');
+      setMessage($('authMessage'), '', '');
+    } catch (e) {
+      setMessage($('authMessage'), e.message || '회원가입하지 못했습니다.', 'error');
+    } finally {
+      $('signupButton').disabled = false;
+    }
+  });
+
+  $('logoutButton').addEventListener('click', async function () {
+    try { await api('/api/solarview/auth/logout', { method: 'POST', body: {} }); } catch (e) { /* 무시 */ }
+    saveToken('');
+    state.user = null;
+    state.sites = [];
+    state.activeSiteId = '';
+    renderSiteList();
+    show($('dashboard'), false);
+    show($('dashEmpty'), true);
+    switchAuthTab('login');
+    showAuth('로그아웃되었습니다.', 'ok');
+  });
+
+  /* ---------------------------- 발전소 목록 ---------------------------- */
+
+  async function loadSites(autoSelect) {
+    var data = await api('/api/solarview/sites');
+    state.sites = Array.isArray(data.sites) ? data.sites : [];
+    renderSiteList();
+    if (state.activeSiteId && !findSite(state.activeSiteId)) {
+      state.activeSiteId = '';
+    }
+    if (!state.activeSiteId && autoSelect && state.sites.length) {
+      await selectSite(state.sites[0].id);
+    } else if (state.activeSiteId) {
+      var active = findSite(state.activeSiteId);
+      if (active) { renderDashboardHeader(active); }
+    } else {
+      show($('dashboard'), false);
+      show($('dashEmpty'), true);
+    }
+  }
+
+  function findSite(id) {
+    for (var i = 0; i < state.sites.length; i++) {
+      if (state.sites[i].id === id) { return state.sites[i]; }
+    }
+    return null;
+  }
+
+  function siteHostText(site) {
+    return (site.host || '') + ':' + (site.port || TYPE_DEFAULT_PORT[site.type] || '');
+  }
+
+  function renderSiteList() {
+    var list = $('siteList');
+    clear(list);
+    state.sites.forEach(function (site) {
+      var item = el('div', 'site-item' + (site.id === state.activeSiteId ? ' active' : ''));
+      var main = el('button', 'site-item-main');
+      main.type = 'button';
+      main.appendChild(el('div', 'site-item-name', site.name || '발전소'));
+      var subText = (TYPE_LABELS[site.type] || site.type) + ' · ' + siteHostText(site);
+      main.appendChild(el('div', 'site-item-sub', subText));
+      main.addEventListener('click', function () { selectSite(site.id); });
+      item.appendChild(main);
+
+      var actions = el('div', 'site-item-actions');
+      var editBtn = el('button', 'icon-btn', '✎');
+      editBtn.type = 'button';
+      editBtn.title = '수정';
+      editBtn.setAttribute('aria-label', '발전소 수정');
+      editBtn.addEventListener('click', function (event) {
+        event.stopPropagation();
+        openSiteModal(site);
+      });
+      var delBtn = el('button', 'icon-btn', '🗑');
+      delBtn.type = 'button';
+      delBtn.title = '삭제';
+      delBtn.setAttribute('aria-label', '발전소 삭제');
+      delBtn.addEventListener('click', function (event) {
+        event.stopPropagation();
+        deleteSite(site);
+      });
+      actions.appendChild(editBtn);
+      actions.appendChild(delBtn);
+      item.appendChild(actions);
+      list.appendChild(item);
+    });
+    show($('siteEmpty'), state.sites.length === 0);
+  }
+
+  async function deleteSite(site) {
+    if (!window.confirm('발전소 "' + (site.name || '') + '"을(를) 삭제할까요?')) { return; }
+    try {
+      await api('/api/solarview/sites?id=' + encodeURIComponent(site.id), { method: 'DELETE' });
+      if (state.activeSiteId === site.id) {
+        state.activeSiteId = '';
+        show($('dashboard'), false);
+        show($('dashEmpty'), true);
+      }
+      await loadSites(false);
+    } catch (e) {
+      window.alert(e.message || '발전소를 삭제하지 못했습니다.');
+    }
+  }
+
+  /* ---------------------------- 발전소 추가/수정 모달 ---------------------------- */
+
+  function updateSiteTypeFields() {
+    var type = $('siteType').value;
+    show($('fieldSmaPassword'), type === 'sma_webbox');
+    show($('fieldChint'), type === 'hyundaiChint');
+    show($('fieldRems'), type === 'rems');
+    var prevDefault = TYPE_DEFAULT_PORT[state.modalTypePrev];
+    var current = ($('sitePort').value || '').trim();
+    if (!current || current === String(prevDefault)) {
+      $('sitePort').placeholder = String(TYPE_DEFAULT_PORT[type] || '');
+    }
+    state.modalTypePrev = type;
+  }
+
+  function openSiteModal(site) {
+    state.editingSiteId = site ? site.id : '';
+    $('siteModalTitle').textContent = site ? '발전소 수정' : '발전소 추가';
+    $('siteName').value = site ? (site.name || '') : '';
+    $('siteType').value = site ? (site.type || 'kaco_wms') : 'kaco_wms';
+    $('siteHost').value = site ? (site.host || '') : '';
+    $('sitePort').value = site && site.port ? String(site.port) : '';
+    $('sitePassword').value = site ? (site.password || '') : '';
+    $('siteUnitIdChint').value = site && site.type === 'hyundaiChint' && site.unitId ? String(site.unitId) : '';
+    $('siteTransport').value = site && site.modbusTransport === 'modbusTcp' ? 'modbusTcp' : 'rtuOverTcp';
+    $('siteModel').value = site ? (site.model || '') : '';
+    $('siteUnitIdRems').value = site && site.type === 'rems' && site.unitId ? String(site.unitId) : '';
+    $('sitePort').placeholder = String(TYPE_DEFAULT_PORT[$('siteType').value] || '');
+    state.modalTypePrev = $('siteType').value;
+    updateSiteTypeFields();
+    setMessage($('siteFormMessage'), '', '');
+    show($('siteModal'), true);
+    $('siteName').focus();
+  }
+
+  function closeSiteModal() {
+    show($('siteModal'), false);
+    state.editingSiteId = '';
+  }
+
+  $('addSiteButton').addEventListener('click', function () { openSiteModal(null); });
+  $('siteModalClose').addEventListener('click', closeSiteModal);
+  $('siteCancelButton').addEventListener('click', closeSiteModal);
+  $('siteType').addEventListener('change', updateSiteTypeFields);
+  $('siteModal').addEventListener('click', function (event) {
+    if (event.target === $('siteModal')) { closeSiteModal(); }
+  });
+  document.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape' && !$('siteModal').classList.contains('hidden')) { closeSiteModal(); }
+  });
+
+  $('siteForm').addEventListener('submit', async function (event) {
+    event.preventDefault();
+    var type = $('siteType').value;
+    var name = ($('siteName').value || '').trim();
+    var host = ($('siteHost').value || '').trim();
+    var portText = ($('sitePort').value || '').trim();
+    if (!name) { setMessage($('siteFormMessage'), '발전소 이름을 입력하세요.', 'error'); return; }
+    if (!host) { setMessage($('siteFormMessage'), '호스트(DDNS 또는 공인 IP)를 입력하세요.', 'error'); return; }
+    var site = { name: name, type: type, host: host };
+    if (state.editingSiteId) { site.id = state.editingSiteId; }
+    if (portText) {
+      if (!/^[0-9]+$/.test(portText) || Number(portText) < 1 || Number(portText) > 65535) {
+        setMessage($('siteFormMessage'), '포트는 1~65535 사이 숫자여야 합니다.', 'error');
+        return;
+      }
+      site.port = parseInt(portText, 10);
+    }
+    if (type === 'sma_webbox') {
+      site.password = $('sitePassword').value || '';
+    } else if (type === 'hyundaiChint') {
+      var unitText = ($('siteUnitIdChint').value || '').trim();
+      if (unitText) {
+        if (!/^[0-9]+$/.test(unitText) || Number(unitText) < 1 || Number(unitText) > 247) {
+          setMessage($('siteFormMessage'), 'Unit ID는 1~247 사이 숫자여야 합니다.', 'error');
+          return;
+        }
+        site.unitId = parseInt(unitText, 10);
+      }
+      site.modbusTransport = $('siteTransport').value;
+      site.model = ($('siteModel').value || '').trim();
+    } else if (type === 'rems') {
+      var stationText = ($('siteUnitIdRems').value || '').trim();
+      if (stationText) {
+        if (!/^[0-9]+$/.test(stationText) || Number(stationText) < 1 || Number(stationText) > 255) {
+          setMessage($('siteFormMessage'), '국번(Station ID)은 1~255 사이 숫자여야 합니다.', 'error');
+          return;
+        }
+        site.unitId = parseInt(stationText, 10);
+      }
+    }
+    $('siteSaveButton').disabled = true;
+    setMessage($('siteFormMessage'), '저장 중...', 'info');
+    try {
+      await api('/api/solarview/sites', { method: 'POST', body: { site: site } });
+      closeSiteModal();
+      await loadSites(false);
+      if (state.activeSiteId) {
+        var active = findSite(state.activeSiteId);
+        if (active) { renderDashboardHeader(active); loadSiteData(false); }
+      }
+    } catch (e) {
+      setMessage($('siteFormMessage'), e.message || '발전소를 저장하지 못했습니다.', 'error');
+    } finally {
+      $('siteSaveButton').disabled = false;
+    }
+  });
+
+  /* ---------------------------- 대시보드 ---------------------------- */
+
+  async function selectSite(id) {
+    var site = findSite(id);
+    if (!site) { return; }
+    state.activeSiteId = id;
+    renderSiteList();
+    show($('dashEmpty'), false);
+    show($('dashboard'), true);
+    renderDashboardHeader(site);
+    await loadSiteData(false);
+  }
+
+  function renderDashboardHeader(site) {
+    $('dashSiteName').textContent = site.name || '발전소';
+    $('dashSiteType').textContent = TYPE_LABELS[site.type] || site.type;
+    var meta = siteHostText(site);
+    if (site.model) { meta += ' · ' + site.model; }
+    if (site.type === 'hyundaiChint' && site.unitId) { meta += ' · Unit ID ' + site.unitId; }
+    if (site.type === 'rems' && site.unitId) { meta += ' · 국번 ' + site.unitId; }
+    $('dashSiteMeta').textContent = meta;
+  }
+
+  function setKpi(powerText, powerSub, todayText, todaySub, totalText, totalSub, statusText, statusSub, statusClass) {
+    $('kpiPower').textContent = powerText;
+    $('kpiPowerSub').textContent = powerSub || '';
+    $('kpiToday').textContent = todayText;
+    $('kpiTodaySub').textContent = todaySub || '';
+    $('kpiTotal').textContent = totalText;
+    $('kpiTotalSub').textContent = totalSub || '';
+    var statusEl = $('kpiStatus');
+    statusEl.textContent = statusText;
+    statusEl.className = 'kpi-value' + (statusClass ? ' ' + statusClass : '');
+    $('kpiStatusSub').textContent = statusSub || '';
+  }
+
+  function resetKpis() {
+    setKpi('—', '', '—', '', '—', '', '—', '', '');
+  }
+
+  function setFault(text, isWarn) {
+    var banner = $('faultBanner');
+    if (!text) {
+      show(banner, false);
+      banner.textContent = '';
+      return;
+    }
+    banner.textContent = text;
+    banner.className = 'fault-banner' + (isWarn ? ' warn' : '');
+    show(banner, true);
+  }
+
+  function addDetail(grid, label, value, sub) {
+    var item = el('div', 'detail-item');
+    item.appendChild(el('div', 'detail-label', label));
+    item.appendChild(el('div', 'detail-value', value));
+    if (sub) { item.appendChild(el('div', 'detail-sub', sub)); }
+    grid.appendChild(item);
+  }
+
+  function addDeviceRow(card, label, value) {
+    var row = el('div', 'device-row');
+    row.appendChild(el('span', '', label));
+    row.appendChild(el('span', '', value));
+    card.appendChild(row);
+  }
+
+  function renderDetailSections(sections) {
+    var area = $('detailArea');
+    clear(area);
+    sections.forEach(function (section) {
+      var panel = el('div', 'panel');
+      var h = el('h3');
+      h.appendChild(document.createTextNode(section.title));
+      if (section.hint) { h.appendChild(el('span', 'hint', ' ' + section.hint)); }
+      panel.appendChild(h);
+      panel.appendChild(section.body);
+      area.appendChild(panel);
+    });
+  }
+
+  function detailGridNode() { return el('div', 'detail-grid'); }
+
+  async function loadSiteData(force) {
+    var site = findSite(state.activeSiteId);
+    if (!site) { return; }
+    if (state.loading) { return; }
+    state.loading = true;
+    var seq = ++state.requestSeq;
+    setMessage($('dashMessage'), '인버터에 연결하는 중...', 'info');
+    $('refreshButton').disabled = true;
+    try {
+      var result;
+      if (site.type === 'sma_webbox') {
+        result = await querySma(site, force);
+      } else if (site.type === 'hyundaiChint') {
+        result = await queryChint(site, force);
+      } else if (site.type === 'rems') {
+        result = await queryRems(site, force);
+      } else {
+        result = await queryKaco(site, force);
+      }
+      if (seq !== state.requestSeq) { return; }
+      renderResult(site, result);
+      setMessage($('dashMessage'), '', '');
+      $('dashUpdated').textContent = '업데이트 ' + kstTimeString() + (result.cached ? ' · 캐시' : '');
+    } catch (e) {
+      if (seq !== state.requestSeq) { return; }
+      resetKpis();
+      setFault('');
+      clear($('detailArea'));
+      $('rawLog').textContent = '—';
+      $('dashUpdated').textContent = '';
+      setMessage($('dashMessage'), (e && e.message) ? e.message : '조회하지 못했습니다.', 'error');
+    } finally {
+      if (seq === state.requestSeq) {
+        state.loading = false;
+        $('refreshButton').disabled = false;
+      }
+    }
+  }
+
+  $('refreshButton').addEventListener('click', function () { loadSiteData(true); });
+
+  /* ---------------------------- KACO WMS ---------------------------- */
+
+  async function queryKaco(site, force) {
+    var base = { type: 'kaco_wms', host: site.host, port: site.port };
+    if (force) { base.force = true; }
+    var results = await Promise.all([
+      api('/api/solarview/query', { method: 'POST', body: Object.assign({}, base, { command: 1 }) }),
+      api('/api/solarview/query', { method: 'POST', body: Object.assign({}, base, { command: 100 }) })
+    ]);
+    return { status: results[0].status || {}, yield: results[1].yield || {}, cached: !!results[0].cached };
+  }
+
+  function renderKaco(site, data) {
+    var st = data.status || {};
+    var yd = data.yield || {};
+    var faultIds = Array.isArray(st.fault_ids) ? st.fault_ids : [];
+    var level = Number(st.fault_level || 0);
+    var statusText = level >= 2 ? '고장' : (level === 1 ? '주의' : '정상');
+    var statusClass = level >= 2 ? 'bad' : (level === 1 ? 'warn' : 'good');
+    setKpi(
+      fmt(st.pv_power_kw, 2) + ' kW', '계통 출력 ' + fmt(st.grid_power_kw, 2) + ' kW',
+      fmtKwh(yd.today_kwh, 1), '',
+      fmtKwh(yd.total_kwh, 1), '',
+      statusText, (st.product_info ? st.product_info : '') + (faultIds.length ? ' · 고장 코드 ' + faultIds.length + '개' : ''), statusClass
+    );
+    if (faultIds.length) {
+      setFault('⚠ 고장 코드: ' + faultIds.join(', ') + ' · fault data ' + (st.fault_data_hex || '—'), level < 2);
+    } else {
+      setFault('');
+    }
+
+    var grid = detailGridNode();
+    addDetail(grid, 'PV 전압', fmt(st.pv_voltage_v, 1) + ' V');
+    addDetail(grid, 'PV 전류', fmt(st.pv_current_a, 1) + ' A');
+    addDetail(grid, 'PV 온도', fmt(st.pv_temp_c, 1) + ' ℃');
+    addDetail(grid, '일사량', fmt(st.pv_irradiation_wm2, 0) + ' W/㎡');
+    addDetail(grid, '인버터 온도', fmt(st.inv_temp_c, 1) + ' ℃');
+    addDetail(grid, '외기 온도', fmt(st.ambient_temp_c, 1) + ' ℃');
+    addDetail(grid, 'DC 링크 전압', fmt(st.dc_link_volt, 1) + ' V');
+    addDetail(grid, '계통 주파수', fmt(st.grid_freq_hz, 1) + ' Hz');
+    addDetail(grid, '계통 전압 R', fmt(st.grid_volt_r, 1) + ' V');
+    addDetail(grid, '계통 전압 S', fmt(st.grid_volt_s, 1) + ' V');
+    addDetail(grid, '계통 전압 T', fmt(st.grid_volt_t, 1) + ' V');
+    addDetail(grid, '계통 전류 R', fmt(st.grid_current_r, 1) + ' A');
+    addDetail(grid, '계통 전류 S', fmt(st.grid_current_s, 1) + ' A');
+    addDetail(grid, '계통 전류 T', fmt(st.grid_current_t, 1) + ' A');
+    addDetail(grid, '인버터 전압 R/S/T', fmt(st.inv_volt_r, 1) + ' / ' + fmt(st.inv_volt_s, 1) + ' / ' + fmt(st.inv_volt_t, 1) + ' V');
+    addDetail(grid, '인버터 전류 R/S/T', fmt(st.inv_current_r, 1) + ' / ' + fmt(st.inv_current_s, 1) + ' / ' + fmt(st.inv_current_t, 1) + ' A');
+    addDetail(grid, '인버터 주파수', fmt(st.inv_freq_hz, 1) + ' Hz');
+    addDetail(grid, '제품 정보', st.product_info || '—');
+    addDetail(grid, 'DIO 상태', String(st.dio_status === undefined ? '—' : st.dio_status), dioText(st.dio_bits));
+
+    renderDetailSections([{ title: '상세 수치', body: grid }]);
+
+    var rawLines = [];
+    rawLines.push('[KACO fault_data_hex] ' + (st.fault_data_hex || '(없음)'));
+    rawLines.push('[fault_ids] ' + (faultIds.length ? faultIds.join(', ') : '(없음)'));
+    rawLines.push('[dio_bits] ' + JSON.stringify(st.dio_bits || {}));
+    rawLines.push('[yield] ' + JSON.stringify(yd));
+    $('rawLog').textContent = rawLines.join('\n');
+  }
+
+  function dioText(bits) {
+    if (!bits || typeof bits !== 'object') { return ''; }
+    var on = [];
+    Object.keys(bits).forEach(function (key) { if (bits[key]) { on.push(key); } });
+    return on.length ? 'ON: ' + on.join(', ') : '모든 비트 0';
+  }
+
+  /* ---------------------------- SMA WebBox ---------------------------- */
+
+  function smaChannels(list) {
+    var out = [];
+    if (!Array.isArray(list)) { return out; }
+    list.forEach(function (item) {
+      if (!item || typeof item !== 'object') { return; }
+      var meta = String(item.meta === undefined || item.meta === null ? '' : item.meta).trim();
+      if (!meta) { return; }
+      out.push({
+        meta: meta,
+        name: item.name === undefined || item.name === null ? '' : String(item.name),
+        value: item.value === undefined || item.value === null ? '' : String(item.value),
+        unit: item.unit === undefined || item.unit === null ? '' : String(item.unit)
+      });
+    });
+    return out;
+  }
+
+  function smaChannelByMeta(channels, metas) {
+    var map = {};
+    channels.forEach(function (c) { map[c.meta] = c; });
+    for (var i = 0; i < metas.length; i++) {
+      var c = map[metas[i]];
+      if (c && c.value !== '' && c.value !== null && c.value !== undefined) { return c; }
+    }
+    return null;
+  }
+
+  function smaNumeric(c) {
+    if (!c) { return null; }
+    var text = String(c.value || '').trim().replace(',', '.');
+    if (!text) { return null; }
+    var n = Number(text);
+    return isFinite(n) ? n : null;
+  }
+
+  function smaToKw(c) {
+    var v = smaNumeric(c);
+    if (v === null) { return null; }
+    var unit = String((c && c.unit) || '').trim().toLowerCase();
+    if (unit === 'kw') { return v; }
+    if (unit === 'mw') { return v * 1000; }
+    if (unit === 'gw') { return v * 1000000; }
+    return v / 1000;
+  }
+
+  function smaToKwh(c) {
+    var v = smaNumeric(c);
+    if (v === null) { return null; }
+    var unit = String((c && c.unit) || '').trim().toLowerCase();
+    if (unit === 'mwh') { return v * 1000; }
+    if (unit === 'gwh') { return v * 1000000; }
+    if (unit === 'wh') { return v / 1000; }
+    return v;
+  }
+
+  function parseSmaDevices(rawResult) {
+    var out = [];
+    function walk(node, parentKey) {
+      if (!Array.isArray(node)) { return; }
+      node.forEach(function (item) {
+        if (!item || typeof item !== 'object') { return; }
+        var key = String(item.key === undefined || item.key === null ? '' : item.key).trim();
+        if (!key) { return; }
+        var name = item.name === undefined || item.name === null ? '' : String(item.name).trim();
+        var serial = item.serial === undefined || item.serial === null ? '' : String(item.serial).trim();
+        var model = item.model || item.type || '';
+        model = String(model || '').trim();
+        var colon = key.indexOf(':');
+        if (colon > 0) {
+          if (!model) { model = key.slice(0, colon).trim(); }
+          if (!serial) { serial = key.slice(colon + 1).trim(); }
+        }
+        out.push({ key: key, name: name, serial: serial, model: model, parentKey: parentKey });
+        walk(item.children, key);
+      });
+    }
+    walk(rawResult && rawResult.devices, '');
+    return out;
+  }
+
+  function smaStatusText(overview) {
+    var msg = String(overview.message || '').trim().toLowerCase();
+    var st = String(overview.status || '').trim().toLowerCase();
+    if (msg && msg !== 'ok' && msg !== 'none' && msg !== 'null') { return { text: '메시지 있음', cls: 'warn' }; }
+    if (st.indexOf('error') >= 0 || st.indexOf('fault') >= 0 || st.indexOf('fehler') >= 0 || st.indexOf('stör') >= 0 || st.indexOf('stoer') >= 0) {
+      return { text: '이상', cls: 'warn' };
+    }
+    if ((overview.powerKw || 0) > 0.05) { return { text: '발전 중', cls: 'good' }; }
+    if (st) {
+      var tokens = st.split(/[,\s]+/).filter(function (t) { return !!t; });
+      for (var i = 0; i < tokens.length; i++) {
+        if (['off', 'stop', 'stopp', 'aus', 'night', 'nacht'].indexOf(tokens[i]) >= 0) {
+          return { text: '정지', cls: 'warn' };
+        }
+      }
+    }
+    return { text: '대기', cls: '' };
+  }
+
+  async function querySma(site, force) {
+    var base = { type: 'sma_webbox', host: site.host, port: site.port, password: site.password || '' };
+    if (force) { base.force = true; }
+    var overviewMap = await api('/api/solarview/query', { method: 'POST', body: Object.assign({}, base, { proc: 'GetPlantOverview' }) });
+    var devicesMap = await api('/api/solarview/query', { method: 'POST', body: Object.assign({}, base, { proc: 'GetDevices' }) });
+    var devices = parseSmaDevices(devicesMap.result);
+    var processMap = null;
+    if (devices.length) {
+      var devParams = devices.slice(0, 50).map(function (d) { return { key: d.key, channels: null }; });
+      processMap = await api('/api/solarview/query', { method: 'POST', body: Object.assign({}, base, { proc: 'GetProcessData', params: { devices: devParams } }) });
+    }
+    return {
+      overviewResult: (overviewMap && overviewMap.result) || {},
+      devices: devices,
+      processResult: (processMap && processMap.result) || null,
+      rawMaps: { overview: overviewMap, devices: devicesMap, processData: processMap },
+      cached: !!overviewMap.cached
+    };
+  }
+
+  function renderSma(site, data) {
+    var overviewResult = data.overviewResult || {};
+    var channels = smaChannels(overviewResult.overview);
+    var powerKw = smaToKw(smaChannelByMeta(channels, ['GriPwr', 'Pac']));
+    var todayKwh = smaToKwh(smaChannelByMeta(channels, ['GriEgyTdy', 'E-Tdy']));
+    var totalKwh = smaToKwh(smaChannelByMeta(channels, ['GriEgyTot', 'E-Total']));
+    var ov = {
+      powerKw: powerKw,
+      todayKwh: todayKwh,
+      totalKwh: totalKwh,
+      status: (smaChannelByMeta(channels, ['OpStt']) || {}).value || '',
+      message: (smaChannelByMeta(channels, ['Msg']) || {}).value || ''
+    };
+    var st = smaStatusText(ov);
+    var statusSubParts = [];
+    if (ov.status) { statusSubParts.push('OpStt: ' + ov.status); }
+    if (ov.message) { statusSubParts.push('Msg: ' + ov.message); }
+    setKpi(
+      fmt(powerKw, 2) + ' kW', 'GriPwr / Pac',
+      fmtKwh(todayKwh, 1), '',
+      fmtKwh(totalKwh, 1), '',
+      st.text, statusSubParts.length ? statusSubParts.join(' · ') : 'WebBox 메시지 없음', st.cls
+    );
+    if (String(ov.message || '').trim() && String(ov.message).trim().toLowerCase() !== 'ok') {
+      setFault('⚠ WebBox 메시지: ' + ov.message, true);
+    } else {
+      setFault('');
+    }
+
+    var sections = [];
+    var grid = detailGridNode();
+    addDetail(grid, 'WebBox OpStt', ov.status || '—');
+    addDetail(grid, 'WebBox Msg', ov.message || '—');
+    addDetail(grid, '등록 장치 수', String(data.devices.length));
+    sections.push({ title: '플랜트 개요', body: grid });
+
+    if (data.processResult && Array.isArray(data.processResult.devices)) {
+      var cards = el('div', 'device-grid');
+      var deviceByKey = {};
+      data.devices.forEach(function (d) { deviceByKey[d.key] = d; });
+      data.processResult.devices.forEach(function (item) {
+        if (!item || typeof item !== 'object') { return; }
+        var key = String(item.key || '');
+        var dev = deviceByKey[key] || { key: key, name: '', serial: '', model: '' };
+        var chs = smaChannels(item.channels);
+        var m = function (metas) { return smaChannelByMeta(chs, metas); };
+        var num = function (metas) { return smaNumeric(m(metas)); };
+        var card = el('div', 'device-card');
+        var head = el('div', 'device-name');
+        var displayName = dev.name || dev.model || key;
+        head.appendChild(el('span', '', displayName));
+        var rPower = smaToKw(m(['Pac', 'GriPwr', 'Pv-Pwr', 'Ppv']));
+        var errRaw = (m(['Error', 'Fehler', 'Msg']) || {}).value || '';
+        var errClean = String(errRaw).trim();
+        var hasErr = errClean && !/^[0,\s,]+$/.test(errClean) && ['ok', 'none', 'null', '-'].indexOf(errClean.toLowerCase()) < 0;
+        var label = hasErr ? '이상' : ((rPower || 0) > 0.05 ? '발전 중' : '대기');
+        var badge = el('span', 'badge ' + (hasErr ? 'warn' : ((rPower || 0) > 0.05 ? 'good' : '')), label);
+        head.appendChild(badge);
+        card.appendChild(head);
+        addDeviceRow(card, '출력', fmt(rPower, 2) + ' kW');
+        addDeviceRow(card, 'AC 전압', fmt(num(['Uac', 'Uac-L1', 'Vac', 'Uac1']), 1) + ' V');
+        addDeviceRow(card, 'AC 전류', fmt(num(['Iac-Ist', 'Iac', 'Iac-L1']), 2) + ' A');
+        addDeviceRow(card, 'DC 전압', fmt(num(['Upv-Ist', 'Upv', 'Udc', 'DcVolt']), 1) + ' V');
+        addDeviceRow(card, 'DC 전류', fmt(num(['Ipv', 'Idc', 'DcCurr']), 2) + ' A');
+        addDeviceRow(card, '주파수', fmt(num(['Fac', 'Freq']), 1) + ' Hz');
+        addDeviceRow(card, '금일', fmtKwh(smaToKwh(m(['E-Today', 'E-Tdy', 'EgyTdy'])), 1));
+        addDeviceRow(card, '누적', fmtKwh(smaToKwh(m(['E-Total', 'EgyTot'])), 1));
+        addDeviceRow(card, '상태', ((m(['Status', 'OpStt', 'OperatingStatus', 'Betriebsart']) || {}).value || '—'));
+        if (errClean) { addDeviceRow(card, '오류', errClean); }
+        if (dev.serial) { addDeviceRow(card, '시리얼', dev.serial); }
+        if (dev.model) { addDeviceRow(card, '모델', dev.model); }
+        cards.appendChild(card);
+      });
+      if (cards.childNodes.length) {
+        sections.push({ title: '인버터별 실시간', hint: '(' + cards.childNodes.length + '대)', body: cards });
+      }
+    } else if (data.devices.length) {
+      var devGrid = detailGridNode();
+      data.devices.forEach(function (d) {
+        addDetail(devGrid, d.name || d.model || d.key, d.key, d.serial ? 'S/N ' + d.serial : '');
+      });
+      sections.push({ title: '등록 장치', body: devGrid });
+    }
+    renderDetailSections(sections);
+
+    var rawText = '';
+    try {
+      rawText = JSON.stringify(data.rawMaps, null, 1);
+    } catch (e) { rawText = '(JSON 변환 실패)'; }
+    if (rawText.length > 6000) { rawText = rawText.slice(0, 6000) + '\n... (이하 생략)'; }
+    $('rawLog').textContent = rawText || '—';
+  }
+
+  /* ---------------------------- HD현대 H125 (Chint CPS Modbus) ---------------------------- */
+
+  async function queryChint(site, force) {
+    var body = {
+      type: 'hyundaiChint',
+      host: site.host,
+      port: site.port,
+      unitId: site.unitId || 1,
+      modbusTransport: site.modbusTransport || 'rtuOverTcp'
+    };
+    if (force) { body.force = true; }
+    var res = await api('/api/solarview/query', { method: 'POST', body: body });
+    return { status: res.status || {}, cached: !!res.cached };
+  }
+
+  function renderChint(site, data) {
+    var st = data.status || {};
+    var mode = Number(st.mode || 0);
+    var isFault = (mode & 0x8000) !== 0;
+    var isCheck = (mode & 0x4000) !== 0;
+    var statusText = isFault ? '고장' : (st.modeLabel || '—');
+    var statusClass = isFault ? 'bad' : (isCheck ? 'warn' : 'good');
+    setKpi(
+      fmt(st.pacKw, 2) + ' kW', 'DC ' + fmt(st.pdcKw, 2) + ' kW · 효율 ' + fmt(st.effPct, 1) + '%',
+      fmtKwh(st.dailyKwh, 1), '',
+      fmtKwh(st.totalKwh, 1), '',
+      statusText, (st.modeHex || '') + (isFault ? ' · 고장 플래그' : ' · ' + (st.modeLabel || '')), statusClass
+    );
+    if (isFault) {
+      var labels = Array.isArray(st.modeLabels) ? st.modeLabels : [];
+      setFault('⚠ 고장 상태 (' + (st.modeHex || '') + '): ' + (labels.length ? labels.join(', ') : '고장 플래그가 켜져 있습니다.'), false);
+    } else if (isCheck) {
+      var labels2 = Array.isArray(st.modeLabels) ? st.modeLabels : [];
+      setFault('상태 확인 필요 (' + (st.modeHex || '') + '): ' + (labels2.length ? labels2.join(', ') : st.modeLabel || ''), true);
+    } else {
+      setFault('');
+    }
+
+    var grid = detailGridNode();
+    addDetail(grid, 'AC 출력 (Pac)', fmt(st.pacKw, 2) + ' kW');
+    addDetail(grid, 'DC 입력 (Pdc)', fmt(st.pdcKw, 2) + ' kW');
+    addDetail(grid, '효율', fmt(st.effPct, 1) + ' %');
+    addDetail(grid, '금일 발전량', fmt(st.dailyKwh, 1) + ' kWh');
+    addDetail(grid, '누적 발전량', fmt(st.totalKwh, 1) + ' kWh');
+    addDetail(grid, '계통 주파수', fmt(st.freqHz, 1) + ' Hz');
+    addDetail(grid, '역률 (PF)', fmt(st.pf, 3));
+    addDetail(grid, '피상전력 (Sac)', fmt(st.sacKva, 1) + ' kVA');
+    addDetail(grid, '무효전력 (Qac)', fmt(st.qacKvar, 1) + ' kVAR');
+    addDetail(grid, '최대 출력 (Pmax)', fmt(st.pmaxKw, 1) + ' kW');
+    addDetail(grid, '운전 시간', fmt(st.runMin, 0) + ' 분');
+    addDetail(grid, '선간전압 Uab', fmt(st.uab, 1) + ' V');
+    addDetail(grid, '선간전압 Ubc', fmt(st.ubc, 1) + ' V');
+    addDetail(grid, '선간전압 Uca', fmt(st.uca, 1) + ' V');
+    addDetail(grid, '상전류 Ia', fmt(st.ia, 1) + ' A');
+    addDetail(grid, '상전류 Ib', fmt(st.ib, 1) + ' A');
+    addDetail(grid, '상전류 Ic', fmt(st.ic, 1) + ' A');
+    addDetail(grid, '방열판 온도', fmt(st.moduleTemp, 1) + ' ℃');
+    addDetail(grid, '내부 온도', fmt(st.ambientTemp, 1) + ' ℃');
+    addDetail(grid, '운전 모드', (st.modeLabel || '—') + ' (' + (st.modeHex || '—') + ')', (st.modeLabels || []).join(', '));
+    addDetail(grid, '모델', st.model || site.model || '—');
+    addDetail(grid, '시리얼 번호', st.serialNumber || '—');
+    addDetail(grid, '전송 방식', site.modbusTransport === 'modbusTcp' ? 'Modbus TCP' : 'RTU over TCP', 'Unit ID ' + (site.unitId || 1));
+    renderDetailSections([{ title: '상세 수치', body: grid }]);
+
+    var lines = [];
+    lines.push('[Chint rawHex] ' + (st.rawHex || '(없음)'));
+    lines.push('[mode] ' + (st.modeHex || '—') + ' · ' + (st.modeLabel || '—'));
+    lines.push('[deviceType] ' + (st.deviceType === undefined ? '—' : st.deviceType));
+    $('rawLog').textContent = lines.join('\n');
+  }
+
+  /* ---------------------------- 금비전자 / REMS ---------------------------- */
+
+  async function queryRems(site, force) {
+    var body = {
+      type: 'rems',
+      host: site.host,
+      port: site.port,
+      stationId: site.unitId || 1
+    };
+    if (force) { body.force = true; }
+    var res = await api('/api/solarview/query', { method: 'POST', body: body });
+    return { status: res.status || {}, cached: !!res.cached };
+  }
+
+  function remsDailyUpdate(site, status) {
+    var totalKwh = isNum(status.totalKwh) ? Number(status.totalKwh) : null;
+    if (totalKwh === null) { return { dailyKwh: null, note: '' }; }
+    var key = REMS_DAILY_KEY + ':' + ((state.user && state.user.username) || '') + ':' + (site.id || '');
+    var today = kstDateString();
+    var prev = null;
+    try {
+      var raw = localStorage.getItem(key);
+      if (raw) { prev = JSON.parse(raw); }
+    } catch (e) { prev = null; }
+    var base = totalKwh;
+    var note = '';
+    if (!prev || !isNum(prev.baseKwh) || !isNum(prev.lastKwh)) {
+      base = totalKwh;
+      note = '첫 관측 기록 (기준 ' + kstTimeString() + ')';
+    } else if (prev.date !== today) {
+      var prevLast = Number(prev.lastKwh);
+      base = prevLast <= totalKwh ? prevLast : totalKwh;
+      note = '전일 마지막 관측 기준 (' + fmt(base, 1) + ' kWh)';
+    } else if (totalKwh < Number(prev.baseKwh)) {
+      base = totalKwh;
+      note = '누적값 감소(초기화) → 기준 재설정';
+    } else {
+      base = Number(prev.baseKwh);
+      note = '기준 ' + fmt(base, 1) + ' kWh (' + (prev.baseAt || prev.date || '') + ')';
+    }
+    var daily = Math.max(0, totalKwh - base);
+    try {
+      localStorage.setItem(key, JSON.stringify({ date: today, baseKwh: base, lastKwh: totalKwh, baseAt: today }));
+    } catch (e) { /* 무시 */ }
+    return { dailyKwh: daily, note: note };
+  }
+
+  function renderRems(site, data) {
+    var st = data.status || {};
+    var daily = remsDailyUpdate(site, st);
+    var isFault = !!st.isFault;
+    var isOperating = st.isOperating !== false;
+    var statusText = st.statusText || (isFault ? '고장' : (isOperating ? '운전 중' : '미작동'));
+    var statusClass = isFault ? 'bad' : (isOperating ? ((Number(st.outputPowerW || 0) > 0) ? 'good' : '') : 'warn');
+    setKpi(
+      fmt(st.outputPowerKw, 2) + ' kW', 'PV ' + fmt(st.pvPowerKw, 2) + ' kW · 효율 ' + fmt(st.efficiencyPct, 1) + '%',
+      fmtKwh(daily.dailyKwh, 1), daily.note || '앱 계산(누적값 차이)',
+      fmtKwh(st.totalKwh, 1), '누적 ' + fmt(st.totalKwh, 1) + ' kWh',
+      statusText, st.statusSub || ('고장 비트 ' + (st.faultHex || '—')), statusClass
+    );
+    if (isFault) {
+      var labels = Array.isArray(st.faultEventLabels) ? st.faultEventLabels : [];
+      setFault('⚠ 고장 비트 ' + (st.faultHex || '—') + ': ' + (labels.length ? labels.join(', ') : (st.statusSub || '고장 상태')), false);
+    } else if (!isOperating) {
+      setFault('인버터 미작동 상태입니다. (' + (st.statusSub || ('고장 비트 ' + (st.faultHex || '—'))) + ')', true);
+    } else {
+      setFault('');
+    }
+
+    var grid = detailGridNode();
+    addDetail(grid, 'PV 전압', fmt(st.pvVoltageV, 1) + ' V');
+    addDetail(grid, 'PV 전류', fmt(st.pvCurrentA, 1) + ' A');
+    addDetail(grid, 'PV 출력', fmt(st.pvPowerW, 0) + ' W');
+    addDetail(grid, '계통 전압', fmt(st.gridVoltageV, 1) + ' V');
+    addDetail(grid, '계통 전류', fmt(st.gridCurrentA, 1) + ' A');
+    addDetail(grid, 'AC 출력', fmt(st.outputPowerW, 0) + ' W');
+    addDetail(grid, '역률', fmt(st.powerFactorPct, 1) + ' %');
+    addDetail(grid, '주파수', fmt(st.frequencyHz, 1) + ' Hz');
+    addDetail(grid, '효율', fmt(st.efficiencyPct, 1) + ' %');
+    addDetail(grid, '누적 발전량 (Wh)', fmt(st.totalWh, 0) + ' Wh');
+    addDetail(grid, '고장 비트', (st.faultHex || '—'), (st.faultLabels || []).join(', '));
+    addDetail(grid, '국번 (Station ID)', String(st.stationId === undefined ? (site.unitId || 1) : st.stationId));
+    addDetail(grid, '데이터 길이', String(st.dataLength === undefined ? '—' : st.dataLength) + ' 바이트');
+    addDetail(grid, '상태 상세', st.statusSub || '—');
+    renderDetailSections([{ title: '상세 수치', body: grid }]);
+
+    var lines = [];
+    lines.push('[REMS frameHex] ' + (st.frameHex || '(없음)'));
+    lines.push('[REMS dataHex] ' + (st.dataHex || '(없음)'));
+    lines.push('[fault] ' + (st.faultHex || '—') + ' · ' + (st.faultLabels || []).join(', '));
+    $('rawLog').textContent = lines.join('\n');
+  }
+
+  /* ---------------------------- 렌더 분기 ---------------------------- */
+
+  function renderResult(site, result) {
+    if (site.type === 'sma_webbox') {
+      renderSma(site, result);
+    } else if (site.type === 'hyundaiChint') {
+      renderChint(site, result);
+    } else if (site.type === 'rems') {
+      renderRems(site, result);
+    } else {
+      renderKaco(site, result);
+    }
+  }
+
+  /* ---------------------------- 시작 ---------------------------- */
+
+  async function boot() {
+    state.token = loadToken();
+    if (!state.token) {
+      showAuth('', '');
+      return;
+    }
+    try {
+      var me = await api('/api/solarview/auth/me');
+      state.user = me;
+      showApp();
+      await loadSites(true);
+    } catch (e) {
+      /* api() 가 401 이면 이미 로그인 화면으로 전환 */
+      if (state.token) {
+        saveToken('');
+        showAuth((e && e.message) ? e.message : '', 'error');
+      }
+    }
+  }
+
+  boot();
+})();
+</script>
+</body>
+</html>
+"""
+
+
 class VWorldProxyHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "vworld-proxy"
@@ -4594,10 +7161,22 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
             pathname = urlsplit(self.path or "/").path
         except ValueError:
             pathname = ""
-        if pathname in ADMIN_POST_PATHS or pathname in INVERTER_POST_PATHS or pathname in AUTH_POST_PATHS:
-            # 관리자 POST, 시공사 계정 인증 POST, 인버터 중계 POST만 예외적으로 허용한다.
-            if pathname == INVERTER_QUERY_PATH or pathname in AUTH_POST_PATHS:
+        if (
+            pathname in ADMIN_POST_PATHS
+            or pathname in INVERTER_POST_PATHS
+            or pathname in AUTH_POST_PATHS
+            or pathname in SOLARVIEW_POST_PATHS
+        ):
+            # 관리자 POST, 시공사 계정 인증 POST, 인버터 중계 POST, 솔라뷰 POST만 예외적으로 허용한다.
+            if (
+                pathname == INVERTER_QUERY_PATH
+                or pathname in AUTH_POST_PATHS
+                or pathname in SOLARVIEW_AUTH_POST_PATHS
+                or pathname == SOLARVIEW_QUERY_PATH
+            ):
                 allow_methods = "POST, OPTIONS"
+            elif pathname == SOLARVIEW_SITES_PATH:
+                allow_methods = "GET, POST, DELETE, OPTIONS"
             else:
                 allow_methods = "GET, POST, OPTIONS"
             self.send_response(204)
@@ -4640,6 +7219,12 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
             return "POST, OPTIONS"
         if pathname == INVERTER_SITES_PATH:
             return "GET, POST, OPTIONS"
+        if pathname in SOLARVIEW_AUTH_POST_PATHS or pathname == SOLARVIEW_QUERY_PATH:
+            return "POST, OPTIONS"
+        if pathname == SOLARVIEW_ME_PATH:
+            return "GET, OPTIONS"
+        if pathname == SOLARVIEW_SITES_PATH:
+            return "GET, POST, DELETE, OPTIONS"
         if (
             find_web_dir() is not None
             and pathname != "/health"
@@ -4732,6 +7317,28 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
         self._reject_method()
 
     def do_DELETE(self):
+        try:
+            pathname = urlsplit(self.path or "/").path
+        except ValueError:
+            pathname = ""
+        if pathname == SOLARVIEW_SITES_PATH:
+            try:
+                return self._handle_solarview_site_delete()
+            except (BrokenPipeError, ConnectionResetError):
+                return None
+            except Exception as exc:  # noqa: BLE001 - 마지막 안전망
+                safe_log(
+                    "unexpected error: %s" % _error_text(exc),
+                    get_key(),
+                    get_kepco_key(),
+                    get_token_secret(),
+                    get_admin_password(),
+                )
+                try:
+                    self._send_json({"error": "internal_error"}, 500)
+                except Exception:  # noqa: BLE001
+                    pass
+                return None
         self._reject_method()
 
     def do_PATCH(self):
@@ -4780,6 +7387,22 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
         # 이용 토큰은 접속 현황의 토큰 ID 기록에도 쓴다(원문은 저장·로그하지 않는다).
         request_token = extract_request_token(self.headers, parts.query)
         self._auth_ctx = None
+
+        # 2-0-SV) 솔라뷰 전용 웹 앱·API (/monitor, /api/solarview/*) — 설계 앱과 분리
+        if pathname == SOLARVIEW_PAGE_PATH:
+            self._record_access(pathname, 200)
+            return self._send_bytes(
+                200,
+                SOLARVIEW_PAGE_HTML,
+                "text/html; charset=utf-8",
+                {"Cache-Control": "no-store"},
+            )
+        if pathname == SOLARVIEW_ME_PATH:
+            return self._handle_solarview_me(parts.query)
+        if pathname == SOLARVIEW_SITES_PATH:
+            return self._handle_solarview_sites_get(parts.query)
+        if pathname in SOLARVIEW_POST_PATHS:
+            return self._method_not_allowed(self._allow_methods(pathname))
 
         # 2-0) 시공사 계정 세션 (/api/auth/*)
         if pathname == AUTH_ME_PATH:
@@ -5271,6 +7894,10 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
         if pathname in INVERTER_POST_PATHS:
             return self._handle_inverter_post(pathname)
 
+        # 솔라뷰 전용 POST (/api/solarview/auth/*, /api/solarview/sites, /api/solarview/query)
+        if pathname in SOLARVIEW_POST_PATHS:
+            return self._handle_solarview_post(pathname)
+
         # 관리자 POST(/admin/issue, /admin/stats, /admin/accounts/*)만 예외 허용, 그 외 경로 POST는 기존대로 405
         if pathname not in ADMIN_POST_PATHS:
             return self._method_not_allowed(self._allow_methods(pathname))
@@ -5314,6 +7941,8 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
         # X-Admin-Password 헤더(log 목록·삭제는 기존 호환으로 password 도 허용)로 받는다.
         if pathname in ADMIN_ACCOUNTS_PATHS:
             return self._handle_admin_accounts_post(pathname, data, admin_password)
+        if pathname in ADMIN_SOLARVIEW_PATHS:
+            return self._handle_admin_solarview_post(pathname, data, admin_password)
 
         password = str(data.get("password", "") or "")
         if not password or not hmac.compare_digest(password, admin_password):
@@ -5577,6 +8206,275 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
 
         self._record_access(pathname, 200, token=token, ip=ip)
         return self._send_json(result, 200)
+
+    # --- 솔라뷰(SolarView) 전용 웹·API --------------------------------------
+
+    def _handle_solarview_me(self, raw_query):
+        """GET /api/solarview/auth/me — sv_ 세션 확인 후 회원 공개 정보."""
+        token = extract_request_token(self.headers, raw_query)
+        status, payload, _user = verify_solarview_session(token)
+        return self._send_json(payload, status)
+
+    def _handle_solarview_sites_get(self, raw_query):
+        """GET /api/solarview/sites — 본인 솔라뷰 계정 발전소 목록."""
+        token = extract_request_token(self.headers, raw_query)
+        status, payload, user = verify_solarview_session(token)
+        if status != 200:
+            return self._send_json(payload, status)
+        username = normalize_account_username(user.get("username"))
+        try:
+            sites = solarview_sites_list(username)
+        except SolarViewError as exc:
+            return self._send_json({"ok": False, "error": exc.code, "message": exc.message}, exc.status)
+        return self._send_json({"ok": True, "username": username, "count": len(sites), "sites": sites}, 200)
+
+    def _handle_solarview_site_delete(self):
+        """DELETE /api/solarview/sites?id=site-xxxx — 본인 계정 발전소 1개 삭제."""
+        ip = client_ip(self.headers, self.client_address)
+        allowed, _remaining = RATE_LIMITER.allow(ip, rate_limit_per_min())
+        if not allowed:
+            self.close_connection = True
+            return self._send_json(
+                {
+                    "ok": False,
+                    "error": "rate_limited",
+                    "message": "요청이 너무 많습니다. 잠시 후 다시 시도해주세요.",
+                },
+                429,
+                {"Retry-After": str(RATE_WINDOW_SEC), "Connection": "close"},
+            )
+        try:
+            raw_query = urlsplit(self.path or "/").query
+        except ValueError:
+            raw_query = ""
+        status, payload, user = verify_solarview_session(extract_request_token(self.headers, raw_query))
+        if status != 200:
+            return self._send_json(payload, status)
+        username = normalize_account_username(user.get("username"))
+        params = dict(parse_qsl(raw_query, keep_blank_values=True))
+        site_id = str(params.get("id") or params.get("siteId") or "").strip()
+        if not site_id:
+            body_text = self._read_request_body(MAX_INVERTER_BODY_BYTES)
+            if body_text:
+                try:
+                    body_data = json.loads(body_text)
+                except ValueError:
+                    body_data = None
+                if isinstance(body_data, dict):
+                    site_id = str(body_data.get("id") or body_data.get("siteId") or "").strip()
+                    if not site_id and isinstance(body_data.get("site"), dict):
+                        site_id = str(body_data["site"].get("id") or "").strip()
+        try:
+            sites = solarview_site_delete(username, site_id)
+        except SolarViewError as exc:
+            return self._send_json({"ok": False, "error": exc.code, "message": exc.message}, exc.status)
+        return self._send_json(
+            {"ok": True, "deleted": site_id, "username": username, "count": len(sites), "sites": sites}, 200
+        )
+
+    def _handle_solarview_post(self, pathname):
+        """POST /api/solarview/auth/(signup|login|logout) · /api/solarview/sites · /api/solarview/query"""
+        ip = client_ip(self.headers, self.client_address)
+        allowed, _remaining = RATE_LIMITER.allow(ip, rate_limit_per_min())
+        if not allowed:
+            self.close_connection = True
+            return self._send_json(
+                {
+                    "ok": False,
+                    "error": "rate_limited",
+                    "message": "요청이 너무 많습니다. 잠시 후 다시 시도해주세요.",
+                },
+                429,
+                {"Retry-After": str(RATE_WINDOW_SEC), "Connection": "close"},
+            )
+
+        if pathname == SOLARVIEW_SIGNUP_PATH:
+            reg_allowed, retry_after = REGISTER_RATE_LIMITER.allow(ip)
+            if not reg_allowed:
+                self.close_connection = True
+                return self._send_json(
+                    {
+                        "ok": False,
+                        "error": "rate_limited",
+                        "message": "회원가입 시도가 너무 많습니다. 잠시 후 다시 시도해주세요.",
+                    },
+                    429,
+                    {"Retry-After": str(retry_after), "Connection": "close"},
+                )
+
+        body_text = self._read_request_body(MAX_INVERTER_BODY_BYTES)
+        if body_text is None:
+            self.close_connection = True
+            return self._send_json(
+                {"ok": False, "error": "BODY_TOO_LARGE", "message": "요청 본문이 너무 큽니다."},
+                413,
+                {"Connection": "close"},
+            )
+        data = self._parse_admin_body(body_text)
+        if data is None:
+            return self._send_json(
+                {"ok": False, "error": "INVALID_REQUEST", "message": "요청 본문은 JSON 객체여야 합니다."},
+                400,
+            )
+
+        secret = get_token_secret()
+
+        if pathname == SOLARVIEW_SIGNUP_PATH:
+            try:
+                user = solarview_signup(data)
+            except SolarViewError as exc:
+                safe_log(
+                    "POST /api/solarview/auth/signup refused: %s" % exc.code,
+                    secret,
+                    get_admin_password(),
+                    get_supabase_service_key(),
+                    get_key(),
+                    get_kepco_key(),
+                )
+                return self._send_json({"ok": False, "error": exc.code, "message": exc.message}, exc.status)
+            info = solarview_public_info(user)
+            info["ok"] = True
+            return self._send_json(
+                {
+                    "ok": True,
+                    "user": info,
+                    "message": "솔라뷰 회원가입이 완료되었습니다. 로그인해 이용할 수 있습니다.",
+                },
+                201,
+            )
+
+        if pathname == SOLARVIEW_LOGIN_PATH:
+            username = normalize_account_username(data.get("username"))
+            password = str(data.get("password") or "")
+            if not username or not password:
+                return self._send_json(
+                    {"ok": False, "error": "INVALID_REQUEST", "message": "아이디와 비밀번호를 입력해주세요."},
+                    400,
+                )
+            if not secret:
+                return self._send_json(
+                    {
+                        "ok": False,
+                        "error": "TOKEN_SECRET_MISSING",
+                        "message": "TOKEN_SECRET 환경변수가 설정되지 않았습니다.",
+                    },
+                    503,
+                )
+            try:
+                info = solarview_login(username, password, secret)
+            except SolarViewError as exc:
+                safe_log(
+                    "POST /api/solarview/auth/login refused: %s" % exc.code,
+                    secret,
+                    get_admin_password(),
+                    get_supabase_service_key(),
+                    get_key(),
+                    get_kepco_key(),
+                )
+                return self._send_json({"ok": False, "error": exc.code, "message": exc.message}, exc.status)
+            return self._send_json(info, 200)
+
+        if pathname == SOLARVIEW_LOGOUT_PATH:
+            # sv_ 세션은 서버 상태 없는 서명 토큰이라 로그아웃은 클라이언트가 토큰을 버리는 것으로 끝난다.
+            return self._send_json({"ok": True, "message": "로그아웃되었습니다."}, 200)
+
+        # 아래는 모두 솔라뷰 로그인 세션(sv_...)이 필요하다.
+        try:
+            raw_query = urlsplit(self.path or "").query
+        except ValueError:
+            raw_query = ""
+        token = extract_request_token(self.headers, raw_query)
+        session_status, session_payload, user = verify_solarview_session(token)
+        if session_status != 200:
+            return self._send_json(session_payload, session_status)
+        username = normalize_account_username(user.get("username"))
+
+        if pathname == SOLARVIEW_SITES_PATH:
+            try:
+                if "sites" in data:
+                    sites = solarview_sites_save(username, data.get("sites"))
+                elif "site" in data:
+                    sites = solarview_site_upsert(username, data.get("site"))
+                elif any(key in data for key in ("host", "type", "name")):
+                    sites = solarview_site_upsert(username, data)
+                else:
+                    raise SolarViewError(
+                        "INVALID_REQUEST", "저장할 발전소(site) 또는 발전소 목록(sites)이 필요합니다.", 400
+                    )
+            except SolarViewError as exc:
+                return self._send_json({"ok": False, "error": exc.code, "message": exc.message}, exc.status)
+            except InverterRelayError as exc:
+                return self._send_json({"ok": False, "error": exc.code, "message": exc.message}, exc.status)
+            return self._send_json({"ok": True, "username": username, "count": len(sites), "sites": sites}, 200)
+
+        # POST /api/solarview/query — 기존 inverter_query(화이트리스트·SSRF 차단·20초 캐시) 그대로 재사용
+        try:
+            result = inverter_query(data)
+        except InverterRelayError as exc:
+            return self._send_json({"ok": False, "error": exc.code, "message": exc.message}, exc.status)
+        except Exception as exc:  # noqa: BLE001 - 마지막 안전망
+            safe_log(
+                "solarview query error: %s" % _error_text(exc),
+                get_key(),
+                get_kepco_key(),
+                get_token_secret(),
+                get_admin_password(),
+            )
+            return self._send_json(
+                {"ok": False, "error": "INVERTER_RELAY_ERROR", "message": "인버터 중계 처리 중 오류가 발생했습니다."},
+                500,
+            )
+        return self._send_json(result, 200)
+
+    def _handle_admin_solarview_post(self, pathname, data, admin_password):
+        """POST /admin/solarview/(list|update) — 관리자 비밀번호 필수."""
+        data = dict(data)
+        provided = (self.headers.get("X-Admin-Password") or "").strip()
+        if not provided:
+            for key in ("adminPassword", "admin_password", "adminPw", "admin_pw", "password"):
+                if str(data.get(key) or "").strip():
+                    provided = str(data.get(key)).strip()
+                    break
+        if not provided or not hmac.compare_digest(provided, admin_password):
+            safe_log(
+                "POST %s refused: invalid admin password" % pathname,
+                get_token_secret(),
+                admin_password,
+                get_key(),
+                get_kepco_key(),
+            )
+            return self._send_json(
+                {"ok": False, "error": "INVALID_PASSWORD", "message": "관리자 비밀번호가 올바르지 않습니다."},
+                401,
+            )
+        try:
+            if pathname == ADMIN_SOLARVIEW_LIST_PATH:
+                users = list_solarview_users()
+                counts = solarview_site_counts()
+                out = []
+                for item in users:
+                    info = solarview_public_info(item)
+                    info["siteCount"] = int(counts.get(info["username"], 0))
+                    out.append(info)
+                return self._send_json({"ok": True, "count": len(out), "users": out}, 200)
+            if pathname == ADMIN_SOLARVIEW_UPDATE_PATH:
+                active = solarview_parse_active(data.get("active"))
+                user = solarview_set_active(data.get("username"), active)
+                info = solarview_public_info(user)
+                info["ok"] = True
+                info["siteCount"] = len(solarview_sites_list(info["username"]))
+                safe_log(
+                    "POST /admin/solarview/update username=%s active=%s" % (info["username"], active),
+                    get_token_secret(),
+                    admin_password,
+                    get_key(),
+                    get_kepco_key(),
+                    get_supabase_service_key(),
+                )
+                return self._send_json(info, 200)
+        except SolarViewError as exc:
+            return self._send_json({"ok": False, "error": exc.code, "message": exc.message}, exc.status)
+        return self._send_json({"ok": False, "error": "not_found"}, 404)
 
     def _read_request_body(self, max_bytes=MAX_ADMIN_BODY_BYTES):
         try:
