@@ -85,6 +85,9 @@ VWorld 프록시 서버 (클라우드타입 Cloudtype 배포용)
   POST /admin/solarview/update                              솔라뷰 회원 활성/비활성 토글(관리자 비밀번호 필요)
   POST /admin/solarview/sites                               솔라뷰 회원 등록 발전소 목록(관리자 비밀번호 필요 · 읽기 전용)
   POST /admin/solarview/query                               솔라뷰 회원 등록 발전소 실시간 조회(관리자 비밀번호 필요 · 읽기 전용 · 기존 inverter_query 재사용)
+  POST /admin/solarview/subscription                        솔라뷰 회원 이용 만료일 1년 연장·지정·해제(관리자 비밀번호 필요 · 연납 요금 계산)
+      · 만료일이 지난 회원의 솔라뷰 로그인·이용(me·sites·query)은 403 SUBSCRIPTION_EXPIRED 로 차단된다.
+      · 만료일 미설정 회원은 기존처럼 무제한(기존 회원 호환)이다.
   GET /req/address                                          주소→좌표 (지오코딩)
   GET /req/data                                             2D 데이터 GetFeature (지적도·용도지역)
   GET /ned/data/ladfrlList                                  토지임야목록 (토지대장 면적)
@@ -201,11 +204,14 @@ ADMIN_SOLARVIEW_UPDATE_PATH = "/admin/solarview/update"
 # 관리자 읽기 전용 발전소 열람(등록 목록·실시간 조회) — 수정·삭제 경로는 두지 않는다.
 ADMIN_SOLARVIEW_SITES_PATH = "/admin/solarview/sites"
 ADMIN_SOLARVIEW_QUERY_PATH = "/admin/solarview/query"
+# 솔라뷰 회원 이용 만료일(연납 구독) 1년 연장·지정·해제 — 관리자 비밀번호 필수
+ADMIN_SOLARVIEW_SUBSCRIPTION_PATH = "/admin/solarview/subscription"
 ADMIN_SOLARVIEW_PATHS = frozenset({
     ADMIN_SOLARVIEW_LIST_PATH,
     ADMIN_SOLARVIEW_UPDATE_PATH,
     ADMIN_SOLARVIEW_SITES_PATH,
     ADMIN_SOLARVIEW_QUERY_PATH,
+    ADMIN_SOLARVIEW_SUBSCRIPTION_PATH,
 })
 ADMIN_POST_PATHS = (
     frozenset({ADMIN_ISSUE_PATH, ADMIN_STATS_PATH}) | ADMIN_ACCOUNTS_PATHS | ADMIN_SOLARVIEW_PATHS
@@ -306,6 +312,7 @@ SOLARVIEW_ERROR_MESSAGES = {
     "INVALID_CREDENTIALS": "아이디 또는 비밀번호가 올바르지 않습니다.",
     "USER_INACTIVE": "비활성화된 계정입니다. 관리자에게 문의해주세요.",
     "USER_NOT_FOUND": "솔라뷰 회원을 찾을 수 없습니다.",
+    "TERMS_NOT_AGREED": ACCOUNT_ERROR_MESSAGES["TERMS_NOT_AGREED"],
     "SESSION_REQUIRED": "솔라뷰 로그인이 필요합니다. 다시 로그인해주세요.",
     "SESSION_INVALID": "로그인 정보가 올바르지 않습니다. 다시 로그인해주세요.",
     "SESSION_EXPIRED": "로그인 기간이 만료되었습니다. 다시 로그인해주세요.",
@@ -313,6 +320,8 @@ SOLARVIEW_ERROR_MESSAGES = {
     "INVALID_SITE": "발전소 항목이 올바르지 않습니다.",
     "SITE_NOT_FOUND": "해당 발전소를 찾을 수 없습니다.",
     "TOO_MANY_SITES": "등록할 수 있는 발전소 수를 넘었습니다.",
+    "SUBSCRIPTION_EXPIRED": "이용 기간이 만료되었습니다. 아인에너지로 연장 문의해주세요.",
+    "INVALID_DATE": "만료일은 YYYY-MM-DD 형식의 올바른 날짜여야 합니다.",
     "STORAGE_ERROR": "저장소에 연결하지 못했습니다. 잠시 후 다시 시도해주세요.",
 }
 
@@ -2344,9 +2353,10 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
   <div id="svMessage" class="message"></div>
   <div class="panel">
     <h3>솔라뷰 회원 목록 <span class="hint">(비밀번호·세션은 표시하지 않음)</span></h3>
+    <div class="note" style="margin-top:6px;">연납 기준: 1개소 50,000원 / 추가 1개소당 45,000원 (10% 할인 고정, VAT 별도)</div>
     <div class="table-wrap">
       <table id="svUserTable">
-        <thead><tr><th>이름</th><th>아이디</th><th>연락처</th><th>발전소</th><th>활성</th><th>가입일</th><th>마지막 로그인</th><th>관리</th></tr></thead>
+        <thead><tr><th>이름</th><th>아이디</th><th>연락처</th><th>발전소</th><th>만료일</th><th>연 요금(VAT별도)</th><th>활성</th><th>가입일</th><th>마지막 로그인</th><th>관리</th></tr></thead>
         <tbody id="svUserBody"></tbody>
       </table>
     </div>
@@ -2786,6 +2796,29 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
       addCell(row, item.username || '-', 'mono');
       addCell(row, item.phone || '-', 'mono');
       addCell(row, item.siteCount != null ? item.siteCount + '개' : '-');
+      var expiryCell = addCell(row, '');
+      if (!item.expiresAt) {
+        expiryCell.textContent = '미설정(무제한)';
+      } else {
+        expiryCell.className = 'mono';
+        expiryCell.textContent = item.expiresAt;
+        var expiryBadge = document.createElement('span');
+        if (item.isExpired) {
+          expiryBadge.className = 'badge bad';
+          expiryBadge.textContent = '만료';
+        } else {
+          expiryBadge.className = 'badge ' + (item.daysLeft != null && item.daysLeft <= 30 ? 'warn' : 'ok');
+          expiryBadge.textContent = 'D-' + (item.daysLeft != null ? item.daysLeft : '-');
+        }
+        expiryCell.appendChild(document.createTextNode(' '));
+        expiryCell.appendChild(expiryBadge);
+      }
+      var feeCell = addCell(row, '');
+      if (item.annualFeeExVat == null || item.annualFeeExVat <= 0) {
+        feeCell.textContent = '—';
+      } else {
+        feeCell.textContent = Number(item.annualFeeExVat).toLocaleString('ko-KR') + '원';
+      }
       var activeCell = addCell(row, '');
       var activeBadge = document.createElement('span');
       activeBadge.className = 'badge ' + (item.active ? 'ok' : 'bad');
@@ -2800,6 +2833,14 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
       activeBtn.textContent = item.active ? '비활성화' : '활성화';
       activeBtn.addEventListener('click', function () { toggleSolarviewUser(item); });
       actions.appendChild(activeBtn);
+      var extendBtn = document.createElement('button');
+      extendBtn.textContent = '+1년 연장';
+      extendBtn.addEventListener('click', function () { extendSolarviewUser(item); });
+      actions.appendChild(extendBtn);
+      var setDateBtn = document.createElement('button');
+      setDateBtn.textContent = '만료일 설정';
+      setDateBtn.addEventListener('click', function () { setSolarviewExpiry(item); });
+      actions.appendChild(setDateBtn);
       var sitesBtn = document.createElement('button');
       sitesBtn.textContent = '발전소 보기';
       sitesBtn.addEventListener('click', function () { openSolarviewSites(item, false); });
@@ -2834,6 +2875,48 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
       await loadSolarviewUsers();
     } catch (e) {
       setSvMessage('활성 상태를 변경하지 못했습니다: ' + e.message, 'error');
+    }
+  }
+  function solarviewExpiryText(data) {
+    if (!data || !data.expiresAt) { return '미설정(무제한)'; }
+    if (data.isExpired) { return data.expiresAt + ' (만료)'; }
+    return data.expiresAt + (data.daysLeft != null ? ' (D-' + data.daysLeft + ')' : '');
+  }
+  async function extendSolarviewUser(item) {
+    if (!window.confirm(item.username + ' 회원의 이용 만료일을 1년 연장할까요?\\n현재: ' + solarviewExpiryText(item))) { return; }
+    try {
+      var data = await adminSolarviewPost('/admin/solarview/subscription', { username: item.username, action: 'extend_year', years: 1 });
+      setSvMessage('1년 연장했습니다: ' + item.username + ' → ' + solarviewExpiryText(data), 'ok');
+      await loadSolarviewUsers();
+    } catch (e) {
+      setSvMessage('만료일을 연장하지 못했습니다: ' + e.message, 'error');
+    }
+  }
+  async function setSolarviewExpiry(item) {
+    var input = window.prompt(item.username + ' 회원의 만료일(YYYY-MM-DD)을 입력하세요.\\n비워 두고 확인하면 만료일을 해제(무제한)합니다.', item.expiresAt || '');
+    if (input === null) { return; }
+    var text = String(input).trim();
+    if (!text) {
+      if (!window.confirm(item.username + ' 회원의 만료일을 해제(무제한)할까요?')) { return; }
+      try {
+        var cleared = await adminSolarviewPost('/admin/solarview/subscription', { username: item.username, action: 'clear' });
+        setSvMessage('만료일을 해제했습니다: ' + item.username + ' → ' + solarviewExpiryText(cleared), 'ok');
+        await loadSolarviewUsers();
+      } catch (e) {
+        setSvMessage('만료일을 해제하지 못했습니다: ' + e.message, 'error');
+      }
+      return;
+    }
+    if (!/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(text)) {
+      setSvMessage('만료일은 YYYY-MM-DD 형식으로 입력하세요.', 'error');
+      return;
+    }
+    try {
+      var saved = await adminSolarviewPost('/admin/solarview/subscription', { username: item.username, action: 'set_date', expiresAt: text });
+      setSvMessage('만료일을 설정했습니다: ' + item.username + ' → ' + solarviewExpiryText(saved), 'ok');
+      await loadSolarviewUsers();
+    } catch (e) {
+      setSvMessage('만료일을 설정하지 못했습니다: ' + e.message, 'error');
     }
   }
   svReload.addEventListener('click', loadSolarviewUsers);
@@ -5167,6 +5250,57 @@ def get_solarview_sites_file():
     return os.path.join(get_inverter_data_dir(), "solarview_sites.json")
 
 
+# 솔라뷰 회원가입 동의 기록(약관 동의 시각 · 마케팅/안내 선택 동의).
+#  · Supabase solarview_users 테이블에는 동의 컬럼이 없고(스키마를 바꾸지 않는다) PostgREST 에
+#    없는 컬럼을 보내면 400 오류가 나므로, 동의 기록은 항상 로컬 JSON(solarview_consents.json)에만
+#    따로 저장한다. Supabase 회원가입·로그인은 이 파일 때문에 절대 실패하지 않는다.
+#  · Supabase 에도 같이 보관하고 싶다면 SQL Editor 에서:
+#      alter table public.solarview_users add column if not exists terms_agreed_at timestamptz;
+#      alter table public.solarview_users add column if not exists marketing_agreed boolean not null default false;
+#    를 실행한 뒤 _SOLARVIEW_USER_COLUMNS · _solarview_user_insert_row · _solarview_user_from_row 에
+#    매핑을 추가하면 된다.
+SOLARVIEW_TERMS_VERSION = "2026-12-25"
+
+
+def get_solarview_consents_file():
+    return os.path.join(get_inverter_data_dir(), "solarview_consents.json")
+
+
+def _solarview_parse_agreed(value):
+    """동의 체크값 → bool. true/1/yes/on/y/동의 만 True (없거나 false 면 False)."""
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true", "yes", "on", "y", "동의")
+
+
+def get_solarview_consent(username):
+    key = normalize_account_username(username)
+    if not key:
+        return None
+    with _SOLARVIEW_LOCK:
+        store = _solarview_store_load(get_solarview_consents_file(), "consents")
+        item = store.get("consents", {}).get(key)
+    return dict(item) if isinstance(item, dict) else None
+
+
+def _solarview_consent_save(username, terms_agreed_at, marketing_agreed, now_text=None):
+    key = normalize_account_username(username)
+    if not key:
+        return
+    with _SOLARVIEW_LOCK:
+        path = get_solarview_consents_file()
+        store = _solarview_store_load(path, "consents")
+        consents = store.setdefault("consents", {})
+        consents[key] = {
+            "termsAgreedAt": terms_agreed_at,
+            "marketingAgreed": bool(marketing_agreed),
+            "termsVersion": SOLARVIEW_TERMS_VERSION,
+        }
+        store["version"] = 1
+        store["updatedAt"] = now_text or _account_now_text()
+        _solarview_store_save(path, store)
+
+
 def _solarview_store_load(path, root_key):
     try:
         with open(path, "r", encoding="utf-8") as handle:
@@ -5185,6 +5319,130 @@ def _solarview_store_save(path, store):
     with open(tmp, "w", encoding="utf-8") as handle:
         json.dump(store, handle, ensure_ascii=False, indent=1)
     os.replace(tmp, path)
+
+
+# 솔라뷰 이용 만료일(연납 구독) 기록 — solarview_consents.json 과 같은 원칙.
+#  · Supabase solarview_users 테이블에는 만료일 컬럼이 없고(스키마를 바꾸지 않는다) PostgREST 에
+#    없는 컬럼을 보내면 400 오류가 나므로, 만료일은 항상 로컬 JSON(solarview_subscriptions.json)에만
+#    따로 저장한다. Supabase 회원가입·로그인은 이 파일 때문에 절대 실패하지 않는다.
+#  · Supabase 에도 같이 보관하고 싶다면 SQL Editor 에서:
+#      alter table public.solarview_users add column if not exists subscription_expires_at date;
+#    를 실행한 뒤 _SOLARVIEW_USER_COLUMNS · _solarview_user_insert_row · _solarview_user_from_row 에
+#    매핑을 추가하면 된다.
+#  · 만료일이 없는 회원(미설정)은 무제한(기존 회원 호환)으로 동작한다.
+#  · 만료일이 있는 회원은 그 날짜의 23:59:59(KST)까지 유효하고, 그 다음 날부터 만료된다.
+#  · 연납 요금: 1개소 50,000원 / 추가 1개소당 45,000원(10% 할인 고정), VAT 별도.
+SOLARVIEW_SUBSCRIPTION_FIRST_FEE = 50000
+SOLARVIEW_SUBSCRIPTION_ADDITIONAL_FEE = 45000
+SOLARVIEW_VAT_RATE = 0.1
+SOLARVIEW_SUBSCRIPTION_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def get_solarview_subscriptions_file():
+    return os.path.join(get_inverter_data_dir(), "solarview_subscriptions.json")
+
+
+def _solarview_parse_date_value(value):
+    """'YYYY-MM-DD' → date. 형식·날짜가 틀리면 None."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not SOLARVIEW_SUBSCRIPTION_DATE_RE.match(text):
+        return None
+    try:
+        return datetime.strptime(text, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def solarview_parse_date(value):
+    """관리자 입력 만료일('YYYY-MM-DD') → date. 빈 값·형식 오류는 400 INVALID_DATE."""
+    day = _solarview_parse_date_value(value)
+    if day is None:
+        raise SolarViewError("INVALID_DATE", status=400)
+    return day
+
+
+def solarview_add_years(day, years=1):
+    """달력 기준 years 년 뒤 날짜(2월 29일은 다음 해 2월 28일로)."""
+    try:
+        return day.replace(year=day.year + int(years))
+    except ValueError:
+        return day.replace(year=day.year + int(years), day=28)
+
+
+def solarview_annual_fee_ex_vat(site_count):
+    """연납 요금(원, VAT 별도) — 1개소 50,000원, 추가 1개소당 45,000원. 0개소면 0원."""
+    count = int(site_count or 0)
+    if count <= 0:
+        return 0
+    return SOLARVIEW_SUBSCRIPTION_FIRST_FEE + (count - 1) * SOLARVIEW_SUBSCRIPTION_ADDITIONAL_FEE
+
+
+def solarview_annual_fee_inc_vat(ex_vat):
+    """VAT 10% 포함 연납 요금(원) — round(exVat * 1.1)."""
+    return int(round(float(ex_vat or 0) * (1 + SOLARVIEW_VAT_RATE)))
+
+
+def get_solarview_subscription(username):
+    key = normalize_account_username(username)
+    if not key:
+        return None
+    with _SOLARVIEW_LOCK:
+        store = _solarview_store_load(get_solarview_subscriptions_file(), "subscriptions")
+        item = store.get("subscriptions", {}).get(key)
+    return dict(item) if isinstance(item, dict) else None
+
+
+def _solarview_subscription_save(username, expires_date, note=None, now_text=None):
+    key = normalize_account_username(username)
+    if not key:
+        return
+    with _SOLARVIEW_LOCK:
+        path = get_solarview_subscriptions_file()
+        store = _solarview_store_load(path, "subscriptions")
+        subs = store.setdefault("subscriptions", {})
+        entry = {
+            "expiresAt": format_date_iso(expires_date),
+            "updatedAt": now_text or _account_now_text(),
+        }
+        if note:
+            entry["note"] = note
+        subs[key] = entry
+        store["version"] = 1
+        store["updatedAt"] = now_text or _account_now_text()
+        _solarview_store_save(path, store)
+
+
+def _solarview_subscription_delete(username, now_text=None):
+    key = normalize_account_username(username)
+    if not key:
+        return
+    with _SOLARVIEW_LOCK:
+        path = get_solarview_subscriptions_file()
+        if not os.path.exists(path):
+            return
+        store = _solarview_store_load(path, "subscriptions")
+        subs = store.get("subscriptions", {})
+        if key in subs:
+            del subs[key]
+            store["version"] = 1
+            store["updatedAt"] = now_text or _account_now_text()
+            _solarview_store_save(path, store)
+
+
+def solarview_expiry_status(username, now=None):
+    """회원 만료 상태 {expiresAt, isExpired, daysLeft}. 미설정이면 expiresAt·daysLeft None, isExpired False(무제한)."""
+    sub = get_solarview_subscription(username)
+    expiry = _solarview_parse_date_value(sub.get("expiresAt")) if isinstance(sub, dict) else None
+    if expiry is None:
+        return {"expiresAt": None, "isExpired": False, "daysLeft": None}
+    today = today_kst(now)
+    return {
+        "expiresAt": format_date_iso(expiry),
+        "isExpired": today > expiry,
+        "daysLeft": (expiry - today).days,
+    }
 
 
 def _solarview_missing_table(exc):
@@ -5372,14 +5630,25 @@ def list_solarview_users():
 
 def solarview_public_info(user):
     user = user or {}
+    username = normalize_account_username(user.get("username"))
+    consent = get_solarview_consent(username) or {}
+    terms_agreed_at = consent.get("termsAgreedAt") or user.get("termsAgreedAt")
+    marketing_agreed = consent.get("marketingAgreed", user.get("marketingAgreed", False))
+    expiry = solarview_expiry_status(username)
     return {
-        "username": normalize_account_username(user.get("username")),
+        "username": username,
         "displayName": str(user.get("displayName") or ""),
         "phone": user.get("phone") or None,
         "active": bool(user.get("active", True)),
         "createdAt": user.get("createdAt"),
         "updatedAt": user.get("updatedAt"),
         "lastLoginAt": user.get("lastLoginAt"),
+        "termsAgreedAt": terms_agreed_at,
+        "marketingAgreed": bool(marketing_agreed),
+        # 이용 만료일(연납 구독) — 미설정이면 무제한(expiresAt·daysLeft None, isExpired False)
+        "expiresAt": expiry.get("expiresAt"),
+        "isExpired": bool(expiry.get("isExpired")),
+        "daysLeft": expiry.get("daysLeft"),
     }
 
 
@@ -5399,6 +5668,11 @@ def solarview_signup(data, now=None):
     phone_raw = str(data.get("phone") or "").strip()
     if len(phone_raw) > ACCOUNT_MAX_PHONE_LENGTH:
         raise SolarViewError("INVALID_PHONE", status=400)
+    # 회원가입 동의 — 기존 accounts 회원가입과 같은 기준(누락·false 모두 거부)
+    if not _solarview_parse_agreed(data.get("termsAgreed")):
+        raise SolarViewError("TERMS_NOT_AGREED", status=400)
+    marketing_agreed = _solarview_parse_agreed(data.get("marketingAgreed"))
+    terms_agreed_at = _as_kst(now).isoformat(timespec="seconds")
     now_text = _account_now_text(now)
     user = {
         "username": username,
@@ -5406,6 +5680,8 @@ def solarview_signup(data, now=None):
         "passwordHash": hash_account_password(password),
         "active": True,
         "phone": phone_raw or None,
+        "termsAgreedAt": terms_agreed_at,
+        "marketingAgreed": marketing_agreed,
         "createdAt": now_text,
         "updatedAt": now_text,
         "lastLoginAt": None,
@@ -5415,7 +5691,10 @@ def solarview_signup(data, now=None):
             with _SOLARVIEW_LOCK:
                 if _supabase_solarview_user_get(username) is not None:
                     raise SolarViewError("USER_EXISTS", status=409)
-                return _supabase_solarview_user_insert(user)
+                saved = _supabase_solarview_user_insert(user)
+            # Supabase 행에는 동의 컬럼을 넣지 않고(스키마 무변경) 로컬 JSON 에만 따로 기록한다.
+            _solarview_consent_save(username, terms_agreed_at, marketing_agreed, now_text)
+            return saved
         except SupabaseError as exc:
             if not _solarview_missing_table(exc):
                 _supabase_log_failure("solarview_users.insert", exc)
@@ -5433,6 +5712,7 @@ def solarview_signup(data, now=None):
         store["version"] = 1
         store["updatedAt"] = now_text
         _solarview_store_save(path, store)
+    _solarview_consent_save(username, terms_agreed_at, marketing_agreed, now_text)
     return dict(user)
 
 
@@ -5549,6 +5829,10 @@ def verify_solarview_session(token, secret=None, now=None):
     if not bool(user.get("active", True)):
         return 403, solarview_error_payload("USER_INACTIVE"), user
     info = solarview_public_info(user)
+    if info.get("isExpired"):
+        expired_payload = solarview_error_payload("SUBSCRIPTION_EXPIRED")
+        expired_payload["expiresAt"] = info.get("expiresAt")
+        return 403, expired_payload, user
     info["ok"] = True
     info["sessionExpiresAt"] = datetime.fromtimestamp(float(payload["exp"]), KST).strftime("%Y-%m-%d %H:%M:%S")
     return 200, info, user
@@ -5566,6 +5850,8 @@ def solarview_login(username, password, secret):
         raise SolarViewError("INVALID_CREDENTIALS", status=401)
     if not bool(user.get("active", True)):
         raise SolarViewError("USER_INACTIVE", status=403)
+    if solarview_expiry_status(key).get("isExpired"):
+        raise SolarViewError("SUBSCRIPTION_EXPIRED", status=403)
     now_text = _account_now_text()
     updated = _solarview_touch_login(key, now_text)
     if isinstance(updated, dict):
@@ -5589,6 +5875,51 @@ def solarview_parse_active(value):
     if text in ("0", "false", "no", "off", "n", "비활성"):
         return False
     raise SolarViewError("INVALID_REQUEST", "active 값은 true 또는 false 여야 합니다.", 400)
+
+
+def solarview_set_subscription(data, now=None):
+    """관리자용 — 솔라뷰 회원 이용 만료일 설정.
+
+    action:
+      · extend_year — 현재 만료일이 오늘(KST) 이후면 기존 만료일 + years 년, 만료됐거나 미설정이면 오늘 + years 년
+      · set_date    — expiresAt('YYYY-MM-DD')으로 지정
+      · clear       — 만료일 해제(무제한)
+    돌려주는 값: 회원 레코드(dict).
+    """
+    data = data if isinstance(data, dict) else {}
+    key = normalize_account_username(data.get("username"))
+    if not key:
+        raise SolarViewError("INVALID_REQUEST", "아이디(username)를 입력해주세요.", 400)
+    action = str(data.get("action") or "").strip().lower()
+    if action not in ("extend_year", "set_date", "clear"):
+        raise SolarViewError("INVALID_REQUEST", "action 은 extend_year · set_date · clear 중 하나여야 합니다.", 400)
+    user = get_solarview_user(key)
+    if not isinstance(user, dict):
+        raise SolarViewError("USER_NOT_FOUND", status=404)
+    now_text = _account_now_text(now)
+    note = str(data.get("note") or "").strip()[:200] or None
+    if action == "clear":
+        _solarview_subscription_delete(key, now_text)
+        return user
+    if action == "set_date":
+        expires = solarview_parse_date(data.get("expiresAt"))
+    else:
+        years_raw = data.get("years", 1)
+        if isinstance(years_raw, bool) or not isinstance(years_raw, (int, str)):
+            raise SolarViewError("INVALID_REQUEST", "연장 기간(years)은 1년 이상 10년 이하의 정수여야 합니다.", 400)
+        try:
+            years = int(str(years_raw).strip())
+        except ValueError:
+            raise SolarViewError("INVALID_REQUEST", "연장 기간(years)은 1년 이상 10년 이하의 정수여야 합니다.", 400) from None
+        if years < 1 or years > 10:
+            raise SolarViewError("INVALID_REQUEST", "연장 기간(years)은 1년 이상 10년 이하의 정수여야 합니다.", 400)
+        today = today_kst(now)
+        current_sub = get_solarview_subscription(key)
+        current = _solarview_parse_date_value(current_sub.get("expiresAt")) if isinstance(current_sub, dict) else None
+        base = current if (current is not None and current >= today) else today
+        expires = solarview_add_years(base, years)
+    _solarview_subscription_save(key, expires, note, now_text)
+    return user
 
 
 def solarview_set_active(username, active):
@@ -6334,6 +6665,84 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
   .device-row span:last-child { font-weight: 600; text-align: right; }
   .raw-log { margin: 0; background: #071220; border: 1px solid var(--line); border-radius: 11px; padding: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; color: #b9d3ea; white-space: pre-wrap; word-break: break-all; max-height: 260px; overflow: auto; line-height: 1.55; }
 
+  /* ---------- 내 발전소 전체 요약 바 (상단) ---------- */
+  .overview-bar { padding: 14px 16px; margin-bottom: 14px; }
+  .overview-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+  .overview-head h3 { margin: 0; }
+  .overview-status { font-size: 12.5px; color: var(--text-sub); margin-top: 4px; font-weight: 600; }
+  .overview-kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .overview-kpi { background: var(--bg-soft); border: 1px solid var(--line); border-radius: 11px; padding: 9px 11px; min-width: 0; }
+  .overview-bar .message { margin-top: 6px; min-height: 0; }
+  .site-stats { display: flex; align-items: center; gap: 6px; margin-top: 5px; flex-wrap: wrap; }
+  .site-stats-text { font-size: 11.5px; color: var(--text-sub); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+  .badge.gray { background: rgba(159, 179, 200, 0.18); color: #c4d0dd; }
+  .site-item.has-fault { border-color: rgba(255, 122, 122, 0.6); background: rgba(255, 122, 122, 0.08); }
+  .site-item.has-error { border-color: rgba(159, 179, 200, 0.55); background: rgba(159, 179, 200, 0.08); }
+  .site-item.has-fault .site-stats-text, .site-item.has-error .site-stats-text { color: #ffd6d6; }
+  @media (max-width: 480px) {
+    .overview-kpis { grid-template-columns: 1fr 1fr; }
+    .overview-kpi:last-child { grid-column: 1 / -1; }
+  }
+
+  /* ---------- 트렌드 카드 (대시보드 상세 수치 바로 위) ---------- */
+  .trend-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+  .trend-head h3 { margin: 0; }
+  .trend-sub { font-size: 11.5px; color: var(--text-dim); }
+  .trend-controls { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+  .trend-periods { display: inline-flex; gap: 4px; background: #0a1929; border: 1px solid var(--line); border-radius: 11px; padding: 3px; }
+  .trend-period { border: none; background: transparent; color: var(--text-sub); font-size: 13px; font-weight: 700; padding: 7px 12px; border-radius: 8px; }
+  .trend-period.active { background: linear-gradient(135deg, var(--accent), var(--accent-2)); color: #1d1503; }
+  .trend-nav { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .trend-anchor { min-width: 88px; text-align: center; font-size: 13.5px; font-weight: 800; color: var(--text); letter-spacing: -0.1px; }
+  .trend-chart-wrap { width: 100%; min-height: 60px; }
+  .trend-svg { width: 100%; height: auto; display: block; touch-action: manipulation; }
+  .trend-grid-line { stroke: rgba(255, 255, 255, 0.08); stroke-width: 1; }
+  .trend-axis-text { fill: var(--text-dim); font-size: 11px; }
+  .trend-bar { fill: rgba(255, 196, 90, 0.82); transition: fill 0.12s ease; }
+  .trend-bar.active { fill: #ffe1a8; }
+  .trend-bar.null-bar { fill: rgba(255, 255, 255, 0.12); }
+  .trend-area { fill: rgba(74, 163, 255, 0.14); stroke: none; }
+  .trend-line { fill: none; stroke: var(--blue); stroke-width: 2.4; stroke-linejoin: round; stroke-linecap: round; }
+  .trend-dot { fill: var(--blue); stroke: #0a1929; stroke-width: 1.5; }
+  .trend-dot.active { fill: #ffe1a8; }
+  .trend-hit { fill: transparent; cursor: pointer; }
+  .trend-tip { font-size: 12.5px; font-weight: 700; color: var(--text); background: #0a1929; border: 1px solid var(--line); border-radius: 9px; padding: 7px 10px; min-height: 32px; margin-top: 4px; line-height: 1.45; }
+  .trend-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
+  .trend-sum-item { background: var(--bg-soft); border: 1px solid var(--line); border-radius: 11px; padding: 9px 11px; min-width: 0; }
+  .trend-sum-label { font-size: 11px; color: var(--text-dim); }
+  .trend-sum-value { font-size: 15px; font-weight: 800; margin-top: 3px; word-break: break-word; }
+  .trend-sum-sub { font-size: 11px; color: var(--text-dim); margin-top: 3px; line-height: 1.4; }
+  .trend-table-wrap { margin-top: 10px; }
+  .trend-table-wrap summary { cursor: pointer; font-size: 12.5px; color: var(--text-sub); font-weight: 700; padding: 4px 0; }
+  .trend-table { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 6px; }
+  .trend-table th, .trend-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  .trend-table td:last-child, .trend-table th:last-child { text-align: right; }
+  .trend-note { margin: 0 0 8px; font-size: 12.5px; color: var(--text-sub); line-height: 1.55; }
+  .trend-snapshot-actions { display: flex; justify-content: flex-end; margin-top: 10px; }
+  .trend-kaco-note { margin: 8px 0 0; font-size: 11.5px; color: var(--text-dim); line-height: 1.5; }
+  @media (max-width: 480px) {
+    .trend-summary { gap: 6px; }
+    .trend-sum-item { padding: 8px 8px; }
+    .trend-sum-value { font-size: 13px; }
+    .trend-period { padding: 7px 9px; font-size: 12.5px; }
+    .trend-anchor { min-width: 72px; font-size: 12.5px; }
+  }
+
+  /* ---------- 회원가입 동의 체크박스 · 약관 전문 모달 ---------- */
+  .terms-box { margin-top: 14px; border: 1px solid var(--line); border-radius: 12px; background: #0a1929; padding: 10px 12px; }
+  .terms-all { display: flex; align-items: center; gap: 8px; padding: 2px 0 8px; margin: 0 0 6px; border-bottom: 1px solid var(--line); font-size: 14px; font-weight: 800; color: var(--text); cursor: pointer; }
+  .terms-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 3px 0; }
+  .terms-row label { display: flex; align-items: flex-start; gap: 8px; margin: 0; font-size: 12.5px; font-weight: 600; color: var(--text-sub); line-height: 1.45; cursor: pointer; flex: 1; min-width: 0; }
+  .terms-row label b { color: var(--accent); font-weight: 800; }
+  .terms-box input[type="checkbox"] { width: 17px; height: 17px; min-width: 17px; margin: 1px 0 0; padding: 0; border: none; background: transparent; box-shadow: none; accent-color: var(--accent); flex: 0 0 auto; }
+  .terms-link { background: transparent; border: 1px solid var(--line-strong); color: var(--text-sub); border-radius: 8px; font-size: 11.5px; font-weight: 700; padding: 4px 8px; flex: 0 0 auto; }
+  .terms-link:hover { color: var(--text); border-color: var(--accent); }
+  .terms-hint { font-size: 11.5px; color: var(--text-dim); margin-top: 6px; min-height: 16px; line-height: 1.45; }
+  .terms-hint.warn { color: #ffd38a; }
+  .terms-doc { font-size: 13px; color: var(--text-sub); line-height: 1.65; max-height: 52vh; overflow-y: auto; }
+  .terms-doc h4 { margin: 0 0 10px; font-size: 14.5px; color: var(--text); }
+  .terms-doc p { margin: 0 0 9px; }
+
   /* ---------- 모달 ---------- */
   .modal { position: fixed; inset: 0; background: rgba(2, 8, 15, 0.7); display: flex; align-items: center; justify-content: center; padding: 18px; z-index: 50; }
   .modal-card { width: 100%; max-width: 480px; max-height: 92vh; overflow-y: auto; background: #12253a; border: 1px solid var(--line-strong); border-radius: 20px; padding: 20px 20px 18px; box-shadow: 0 30px 70px rgba(0, 0, 0, 0.55); }
@@ -6395,7 +6804,26 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
       <input id="signupPassword" name="password" type="password" autocomplete="new-password" placeholder="6자 이상">
       <label for="signupPassword2">비밀번호 확인</label>
       <input id="signupPassword2" name="password2" type="password" autocomplete="new-password" placeholder="비밀번호 다시 입력">
-      <button type="submit" id="signupButton" class="btn primary block">회원가입</button>
+      <div id="signupTermsBox" class="terms-box">
+        <label class="terms-all"><input type="checkbox" id="termsAll"><span>전체 동의</span></label>
+        <div class="terms-row">
+          <label><input type="checkbox" id="termsService" class="terms-required"><span><b>[필수]</b> 이용약관 및 서비스 면책 동의</span></label>
+          <button type="button" class="terms-link" data-terms="service">전문 보기</button>
+        </div>
+        <div class="terms-row">
+          <label><input type="checkbox" id="termsPrivacy" class="terms-required"><span><b>[필수]</b> 개인정보 수집·이용 동의</span></label>
+          <button type="button" class="terms-link" data-terms="privacy">전문 보기</button>
+        </div>
+        <div class="terms-row">
+          <label><input type="checkbox" id="termsAccess" class="terms-required"><span><b>[필수]</b> 발전소 접속 허용 및 관리자 A/S 열람 동의</span></label>
+          <button type="button" class="terms-link" data-terms="access">전문 보기</button>
+        </div>
+        <div class="terms-row">
+          <label><input type="checkbox" id="termsMarketing"><span><b>[선택]</b> 고장·업데이트 안내 수신 동의</span></label>
+        </div>
+        <div id="signupTermsHint" class="terms-hint warn">필수 동의 항목 3개를 모두 체크해야 가입할 수 있습니다.</div>
+      </div>
+      <button type="submit" id="signupButton" class="btn primary block" disabled>회원가입</button>
     </form>
     <div id="authMessage" class="message"></div>
     <p class="auth-note">솔라뷰 웹과 모바일 앱에서 같은 계정으로 로그인합니다.<br>설계 앱(솔라디자인솔루션) 계정과는 별도로 관리됩니다.</p>
@@ -6406,6 +6834,7 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
   <header class="topbar">
     <div class="brand small"><b>☀️ 솔라뷰</b><span class="brand-sub">SolarView</span></div>
     <div class="topbar-right">
+      <span id="userExpiry" class="user-label"></span>
       <span id="userLabel" class="user-label"></span>
       <button type="button" id="logoutButton" class="btn ghost small">로그아웃</button>
     </div>
@@ -6420,6 +6849,22 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
       <div id="siteEmpty" class="empty hidden">등록된 발전소가 없습니다.<br>발전소를 추가해 실시간 모니터링을 시작하세요.</div>
     </aside>
     <main class="main">
+      <section id="overviewBar" class="panel overview-bar hidden" aria-label="내 발전소 전체 요약">
+        <div class="overview-head">
+          <div>
+            <h3>내 발전소 전체</h3>
+            <div id="overviewStatus" class="overview-status">—</div>
+          </div>
+          <button type="button" id="overviewRefresh" class="btn small">전체 상태 새로고침</button>
+        </div>
+        <div class="overview-kpis">
+          <div class="overview-kpi"><div class="trend-sum-label">총 현재 출력</div><div class="trend-sum-value" id="overviewPower">—</div></div>
+          <div class="overview-kpi"><div class="trend-sum-label">총 금일 발전량</div><div class="trend-sum-value" id="overviewToday">—</div></div>
+          <div class="overview-kpi"><div class="trend-sum-label">가동 현황</div><div class="trend-sum-value" id="overviewCounts">—</div></div>
+        </div>
+        <div id="overviewMessage" class="message"></div>
+        <p class="trend-kaco-note">등록된 모든 발전소를 한 번에 조회합니다(동시 3개소 · 20초 캐시). 「전체 상태 새로고침」은 캐시를 건너뛰고 다시 조회합니다.</p>
+      </section>
       <div id="dashEmpty" class="dash-empty">
         <div class="dash-empty-icon">☀️</div>
         <h3>발전소를 선택하세요</h3>
@@ -6444,6 +6889,46 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
           <div class="kpi"><div class="kpi-label">상태</div><div class="kpi-value" id="kpiStatus">—</div><div class="kpi-sub" id="kpiStatusSub"></div></div>
         </div>
         <div id="faultBanner" class="fault-banner hidden"></div>
+        <section id="trendPanel" class="panel trend-panel" aria-label="트렌드">
+          <div class="trend-head">
+            <h3>📈 트렌드</h3>
+            <span id="trendSub" class="trend-sub"></span>
+          </div>
+          <div id="trendKaco">
+            <div class="trend-controls">
+              <div id="trendPeriods" class="trend-periods" role="group" aria-label="트렌드 기간 선택">
+                <button type="button" class="trend-period" data-period="hour" aria-pressed="false">시간별</button>
+                <button type="button" class="trend-period" data-period="day" aria-pressed="false">일별</button>
+                <button type="button" class="trend-period" data-period="month" aria-pressed="false">월별</button>
+                <button type="button" class="trend-period" data-period="year" aria-pressed="false">연별</button>
+              </div>
+              <div class="trend-nav">
+                <button type="button" id="trendPrev" class="btn small ghost" aria-label="이전 기간">◀</button>
+                <span id="trendAnchor" class="trend-anchor"></span>
+                <button type="button" id="trendNext" class="btn small ghost" aria-label="다음 기간">▶</button>
+                <button type="button" id="trendRefresh" class="btn small">↻ 새로고침</button>
+              </div>
+            </div>
+            <div id="trendMessage" class="message"></div>
+            <div id="trendChartWrap" class="trend-chart-wrap"></div>
+            <div id="trendTip" class="trend-tip">—</div>
+            <div id="trendSummary" class="trend-summary"></div>
+            <details id="trendTableWrap" class="trend-table-wrap">
+              <summary>수치 표 보기</summary>
+              <div id="trendTable"></div>
+            </details>
+            <p class="trend-kaco-note">KACO WMS 인버터 SD카드 통계 조회(코드 27 일 상세 · 28 일 합계 · 29 월 합계) 기준입니다. 연별 합계는 월 합계 12개를 더해 계산하며, 값이 없는 기간은 인버터에 자료가 없는 것입니다.</p>
+          </div>
+          <div id="trendSnapshot" class="hidden">
+            <p id="trendSnapshotNote" class="trend-note"></p>
+            <div id="trendSnapshotChart" class="trend-chart-wrap"></div>
+            <div id="trendSnapshotTip" class="trend-tip">—</div>
+            <div id="trendSnapshotSummary" class="trend-summary"></div>
+            <div class="trend-snapshot-actions">
+              <button type="button" id="trendSnapshotClear" class="btn small danger">기록 초기화</button>
+            </div>
+          </div>
+        </section>
         <div id="detailArea" class="detail-area"></div>
         <div class="panel raw-panel">
           <h3>진단 · raw HEX 로그</h3>
@@ -6514,12 +6999,63 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<div id="termsModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="termsModalTitle">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3 id="termsModalTitle">약관 전문</h3>
+      <button type="button" id="termsModalClose" class="icon-btn" aria-label="닫기">✕</button>
+    </div>
+    <div id="termsModalBody" class="terms-doc"></div>
+    <div class="modal-actions">
+      <button type="button" id="termsModalOk" class="btn primary">확인</button>
+    </div>
+  </div>
+</div>
+
 <script>
 (function () {
   'use strict';
 
   var TOKEN_KEY = 'solarview_session_v1';
   var REMS_DAILY_KEY = 'solarview_rems_daily_v1';
+  var TREND_SNAPSHOT_KEY = 'solarview_trend_snapshots_v1';
+  var TREND_SNAPSHOT_MIN_INTERVAL_MS = 60000;
+  var TREND_SNAPSHOT_MAX = 200;
+  var TREND_KACO_GROUP = 1; /* KACO 통계 group 1 = PV Power */
+  var TREND_YEAR_WINDOW = 5;
+  var TREND_MIN_YEAR = 2015;
+  var SVG_NS = 'http' + ':' + '//www.w3.org/2000/svg';
+  var TREND_PERIOD_LABELS = { hour: '시간별', day: '일별', month: '월별', year: '연별' };
+  var TERMS_DOCS = {
+    service: {
+      title: '이용약관 및 서비스 면책 동의',
+      paragraphs: [
+        '솔라뷰는 아인에너지가 운영하는 태양광 발전소 모니터링 참고 도구입니다.',
+        '화면에 표시되는 출력·발전량·상태 값은 회원이 등록한 인버터와 통신 중계기를 통해 수신한 참고용 데이터이며, 계량기 검침·한전 정산·발전사업 수익 정산의 공식 근거가 아닙니다.',
+        '솔라뷰는 KACO·SMA·HD현대(Chint)·금비전자 등 인버터 제조사의 공식 모니터링 서비스가 아니며, 제조사와 제휴·보증 관계가 없습니다.',
+        '통신 두절, 인버터 고장, DDNS·네트워크 장애, 서버 점검 등으로 데이터가 누락·지연·부정확할 수 있으며, 이로 인한 손해에 대해 아인에너지는 책임을 지지 않습니다.',
+        '회원은 등록한 발전소의 접속 정보를 적법하게 관리할 책임이 있으며, 서비스는 사전 고지 없이 변경·중단될 수 있습니다.'
+      ]
+    },
+    privacy: {
+      title: '개인정보 수집·이용 동의',
+      paragraphs: [
+        '수집 항목: 아이디, 이름, 연락처(선택), 발전소 접속정보(호스트·포트·국번, SMA WebBox 비밀번호 포함)',
+        '수집·이용 목적: 회원 관리, 태양광 발전소 모니터링 서비스 제공, 장애 대응 및 고객 지원',
+        '보유 기간: 회원 탈퇴 시까지',
+        '책임자: 아인에너지 임대규',
+        '동의를 거부할 수 있으나, 필수 항목에 동의하지 않으면 회원가입과 서비스 이용이 제한됩니다.'
+      ]
+    },
+    access: {
+      title: '발전소 접속 허용 및 관리자 A/S 열람 동의',
+      paragraphs: [
+        '회원이 등록한 인버터·중계기의 주소(DDNS·IP)와 포트에 솔라뷰 중계서버가 접속해 상태·발전량·통계를 조회(읽기 전용)하는 것을 허용합니다.',
+        '장애·고객 지원(A/S) 목적을 위해 관리자가 회원의 발전소 목록과 조회 값을 읽기 전용으로 열람할 수 있습니다.',
+        '관리자는 발전소 정보를 수정·삭제할 수 없으며, 상대 제어(쓰기) 명령은 사용하지 않습니다.'
+      ]
+    }
+  };
   var TYPE_LABELS = {
     kaco_wms: 'KACO WMS',
     sma_webbox: 'SMA WebBox',
@@ -6538,6 +7074,19 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
     requestSeq: 0,
     modalTypePrev: 'kaco_wms'
   };
+
+  /* 트렌드 카드 상태 (KACO 통계 기간·기준일, 조회 세대 번호로 오래된 응답 무시) */
+  var trend = {
+    period: 'hour',
+    anchor: null,
+    seq: 0,
+    loading: false,
+    data: null
+  };
+
+  /* 내 발전소 전체 요약 상태 (발전소 id별 최신 요약·조회 세대 번호) */
+  var siteSummaries = {};
+  var overview = { seq: 0, loading: false };
 
   function $(id) { return document.getElementById(id); }
 
@@ -6620,7 +7169,7 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
       var code = data.error || ('HTTP_' + response.status);
       var message = data.message || ('요청을 처리하지 못했습니다 (' + response.status + ')');
       var err = new ApiError(response.status, code, message);
-      if (state.token && (response.status === 401 || (response.status === 403 && code === 'USER_INACTIVE'))) {
+      if (state.token && (response.status === 401 || (response.status === 403 && (code === 'USER_INACTIVE' || code === 'SUBSCRIPTION_EXPIRED')))) {
         handleSessionInvalid(message);
       }
       throw err;
@@ -6655,6 +7204,19 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
       label += (label ? ' (' + state.user.username + ')' : state.user.username);
     }
     $('userLabel').textContent = label;
+    // 이용 만료일(연납 구독) — 설정된 회원만 상단 계정 표시줄에 작게 표시(미설정=무제한이면 표시 안 함)
+    var expiryEl = $('userExpiry');
+    var expiryText = '';
+    if (state.user && state.user.expiresAt) {
+      expiryText = '만료일: ' + state.user.expiresAt;
+      if (state.user.isExpired) {
+        expiryText += ' (만료)';
+      } else if (state.user.daysLeft != null) {
+        expiryText += ' (D-' + state.user.daysLeft + ')';
+      }
+    }
+    expiryEl.textContent = expiryText;
+    expiryEl.style.display = expiryText ? '' : 'none';
   }
 
   function handleSessionInvalid(message) {
@@ -6662,6 +7224,8 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
     state.user = null;
     state.sites = [];
     state.activeSiteId = '';
+    resetTrendState();
+    resetOverviewState();
     showAuth(message || '로그인 세션이 만료되었습니다. 다시 로그인해주세요.', 'error');
   }
 
@@ -6671,6 +7235,7 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
     $('tabSignup').classList.toggle('active', !isLogin);
     show($('loginForm'), isLogin);
     show($('signupForm'), !isLogin);
+    if (!isLogin) { refreshSignupTerms(); }
     setMessage($('authMessage'), '', '');
   }
 
@@ -6709,6 +7274,85 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
     }
   });
 
+  /* ---------------------------- 회원가입 동의 체크박스 · 약관 전문 ---------------------------- */
+
+  function signupTermsState() {
+    var service = !!$('termsService').checked;
+    var privacy = !!$('termsPrivacy').checked;
+    var access = !!$('termsAccess').checked;
+    var marketing = !!$('termsMarketing').checked;
+    return {
+      service: service,
+      privacy: privacy,
+      access: access,
+      marketing: marketing,
+      required: service && privacy && access,
+      all: service && privacy && access && marketing
+    };
+  }
+
+  function refreshSignupTerms() {
+    var s = signupTermsState();
+    $('termsAll').checked = s.all;
+    var hint = $('signupTermsHint');
+    if (s.required) {
+      hint.textContent = s.marketing
+        ? '필수·선택 항목에 모두 동의했습니다.'
+        : '필수 동의 항목에 동의했습니다. (선택 항목은 동의하지 않아도 가입됩니다.)';
+      hint.className = 'terms-hint';
+    } else {
+      hint.textContent = '필수 동의 항목 3개를 모두 체크해야 가입할 수 있습니다.';
+      hint.className = 'terms-hint warn';
+    }
+    $('signupButton').disabled = !s.required;
+    return s;
+  }
+
+  function resetSignupTerms() {
+    var ids = ['termsAll', 'termsService', 'termsPrivacy', 'termsAccess', 'termsMarketing'];
+    ids.forEach(function (id) { $(id).checked = false; });
+    refreshSignupTerms();
+  }
+
+  function openTermsModal(docKey) {
+    var doc = TERMS_DOCS[docKey];
+    var body = $('termsModalBody');
+    clear(body);
+    if (!doc) { return; }
+    $('termsModalTitle').textContent = doc.title;
+    body.appendChild(el('h4', '', doc.title));
+    doc.paragraphs.forEach(function (line) { body.appendChild(el('p', '', line)); });
+    show($('termsModal'), true);
+  }
+
+  function closeTermsModal() { show($('termsModal'), false); }
+
+  $('termsAll').addEventListener('change', function () {
+    var on = !!$('termsAll').checked;
+    var ids = ['termsService', 'termsPrivacy', 'termsAccess', 'termsMarketing'];
+    ids.forEach(function (id) { $(id).checked = on; });
+    refreshSignupTerms();
+  });
+
+  ['termsService', 'termsPrivacy', 'termsAccess', 'termsMarketing'].forEach(function (id) {
+    $(id).addEventListener('change', refreshSignupTerms);
+  });
+
+  $('signupTermsBox').addEventListener('click', function (event) {
+    var target = event.target;
+    if (target && target.getAttribute && target.getAttribute('data-terms')) {
+      openTermsModal(target.getAttribute('data-terms'));
+    }
+  });
+
+  $('termsModalClose').addEventListener('click', closeTermsModal);
+  $('termsModalOk').addEventListener('click', closeTermsModal);
+  $('termsModal').addEventListener('click', function (event) {
+    if (event.target === $('termsModal')) { closeTermsModal(); }
+  });
+
+  refreshSignupTerms();
+
   $('signupForm').addEventListener('submit', async function (event) {
     event.preventDefault();
     var username = ($('signupUsername').value || '').trim().toLowerCase();
@@ -6732,12 +7376,20 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
       setMessage($('authMessage'), '비밀번호가 서로 다릅니다.', 'error');
       return;
     }
+    var termsState = refreshSignupTerms();
+    if (!termsState.required) {
+      setMessage($('authMessage'), '필수 동의 항목(이용약관·개인정보·발전소 접속 허용)에 모두 동의해주세요.', 'error');
+      return;
+    }
     $('signupButton').disabled = true;
     setMessage($('authMessage'), '가입 중...', 'info');
     try {
       await api('/api/solarview/auth/signup', {
         method: 'POST',
-        body: { username: username, password: password, name: name, phone: phone }
+        body: {
+          username: username, password: password, name: name, phone: phone,
+          termsAgreed: true, marketingAgreed: termsState.marketing
+        }
       });
       $('signupPassword').value = '';
       $('signupPassword2').value = '';
@@ -6746,12 +7398,13 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
       $('signupUsername').value = '';
       $('signupName').value = '';
       $('signupPhone').value = '';
+      resetSignupTerms();
       switchAuthTab('login');
       setMessage($('authMessage'), '', '');
     } catch (e) {
       setMessage($('authMessage'), e.message || '회원가입하지 못했습니다.', 'error');
     } finally {
-      $('signupButton').disabled = false;
+      refreshSignupTerms();
     }
   });
 
@@ -6761,9 +7414,12 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
     state.user = null;
     state.sites = [];
     state.activeSiteId = '';
+    resetTrendState();
+    resetOverviewState();
     renderSiteList();
     show($('dashboard'), false);
     show($('dashEmpty'), true);
+    renderOverview();
     switchAuthTab('login');
     showAuth('로그아웃되었습니다.', 'ok');
   });
@@ -6786,6 +7442,13 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
       show($('dashboard'), false);
       show($('dashEmpty'), true);
     }
+    if (state.sites.length) {
+      refreshAllSites(false);
+    } else {
+      resetOverviewState();
+      renderOverview();
+      renderSiteList();
+    }
   }
 
   function findSite(id) {
@@ -6803,12 +7466,17 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
     var list = $('siteList');
     clear(list);
     state.sites.forEach(function (site) {
-      var item = el('div', 'site-item' + (site.id === state.activeSiteId ? ' active' : ''));
+      var summary = siteSummaries[site.id];
+      var itemClass = 'site-item' + (site.id === state.activeSiteId ? ' active' : '');
+      if (summary && summary.phase === 'error') { itemClass += ' has-error'; }
+      else if (summary && summary.phase === 'done' && summary.kind === 'bad') { itemClass += ' has-fault'; }
+      var item = el('div', itemClass);
       var main = el('button', 'site-item-main');
       main.type = 'button';
       main.appendChild(el('div', 'site-item-name', site.name || '발전소'));
       var subText = (TYPE_LABELS[site.type] || site.type) + ' · ' + siteHostText(site);
       main.appendChild(el('div', 'site-item-sub', subText));
+      main.appendChild(siteStatsLine(site));
       main.addEventListener('click', function () { selectSite(site.id); });
       item.appendChild(main);
 
@@ -6901,6 +7569,7 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
   });
   document.addEventListener('keydown', function (event) {
     if (event.key === 'Escape' && !$('siteModal').classList.contains('hidden')) { closeSiteModal(); }
+    if (event.key === 'Escape' && !$('termsModal').classList.contains('hidden')) { closeTermsModal(); }
   });
 
   $('siteForm').addEventListener('submit', async function (event) {
@@ -6970,6 +7639,7 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
     show($('dashEmpty'), false);
     show($('dashboard'), true);
     renderDashboardHeader(site);
+    resetTrendForSite(site);
     await loadSiteData(false);
   }
 
@@ -7063,7 +7733,14 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
         result = await queryKaco(site, force);
       }
       if (seq !== state.requestSeq) { return; }
-      renderResult(site, result);
+      var snapshot = renderResult(site, result);
+      prepareTrendSection(site);
+      if (site.type === 'kaco_wms') {
+        loadTrend(false);
+      } else {
+        recordTrendSnapshot(site, snapshot);
+        renderSnapshotTrend(site);
+      }
       setMessage($('dashMessage'), '', '');
       $('dashUpdated').textContent = '업데이트 ' + kstTimeString() + (result.cached ? ' · 캐시' : '');
     } catch (e) {
@@ -7073,6 +7750,9 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
       clear($('detailArea'));
       $('rawLog').textContent = '—';
       $('dashUpdated').textContent = '';
+      if (site.type === 'kaco_wms' && !trend.data) {
+        setMessage($('trendMessage'), '실시간 조회에 실패했습니다. ↻ 새로고침 버튼으로 트렌드만 다시 불러올 수 있습니다.', 'info');
+      }
       setMessage($('dashMessage'), (e && e.message) ? e.message : '조회하지 못했습니다.', 'error');
     } finally {
       if (seq === state.requestSeq) {
@@ -7083,6 +7763,805 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
   }
 
   $('refreshButton').addEventListener('click', function () { loadSiteData(true); });
+
+  /* ---------------------------- 트렌드 카드 (KACO 통계 · 타 기종 조회 누적) ---------------------------- */
+
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+
+  function kstNowParts() {
+    var d = new Date(Date.now() + (9 * 60 * 60 * 1000));
+    return { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate() };
+  }
+
+  function kstPartsOf(ms) {
+    var d = new Date(Number(ms) + (9 * 60 * 60 * 1000));
+    return { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate(), hour: d.getUTCHours(), minute: d.getUTCMinutes() };
+  }
+
+  function daysInMonth(year, month) { return new Date(Date.UTC(year, month, 0)).getUTCDate(); }
+
+  function shiftTrendAnchor(anchor, period, delta) {
+    if (period === 'hour') {
+      var d = new Date(Date.UTC(anchor.year, anchor.month - 1, anchor.day + delta));
+      return { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate() };
+    }
+    if (period === 'day') {
+      var total = anchor.year * 12 + (anchor.month - 1) + delta;
+      return { year: Math.floor(total / 12), month: (total % 12) + 1, day: 1 };
+    }
+    return { year: anchor.year + delta, month: 1, day: 1 };
+  }
+
+  function trendCanGoNext(period, anchor, now) {
+    if (period === 'hour') {
+      if (anchor.year !== now.year) { return anchor.year < now.year; }
+      if (anchor.month !== now.month) { return anchor.month < now.month; }
+      return anchor.day < now.day;
+    }
+    if (period === 'day') {
+      return anchor.year < now.year || (anchor.year === now.year && anchor.month < now.month);
+    }
+    return anchor.year < now.year;
+  }
+
+  function trendCanGoPrev(anchor) { return anchor.year > TREND_MIN_YEAR; }
+
+  function trendYearStart(anchorYear) { return Math.max(TREND_MIN_YEAR, anchorYear - (TREND_YEAR_WINDOW - 1)); }
+
+  function trendAnchorLabel(period, anchor) {
+    if (period === 'hour') { return anchor.year + '-' + pad2(anchor.month) + '-' + pad2(anchor.day); }
+    if (period === 'day') { return anchor.year + '-' + pad2(anchor.month); }
+    if (period === 'month') { return String(anchor.year); }
+    var start = trendYearStart(anchor.year);
+    return start === anchor.year ? String(anchor.year) : (start + '–' + anchor.year);
+  }
+
+  function resetTrendState() {
+    trend.seq += 1;
+    trend.loading = false;
+    trend.data = null;
+    trend.anchor = null;
+    trend.period = 'hour';
+  }
+
+  function resetOverviewState() {
+    overview.seq += 1;
+    overview.loading = false;
+    siteSummaries = {};
+  }
+
+  /* 타 기종(SMA · HD현대 · REMS) 조회 누적 — 계정·발전소 id 별로 분리 저장, 비밀번호·세션은 저장하지 않는다 */
+
+  function trendSnapshotKey(site) {
+    var user = (state.user && state.user.username) ? String(state.user.username) : '';
+    var siteId = (site && site.id) ? String(site.id) : '';
+    return TREND_SNAPSHOT_KEY + ':' + user + ':' + siteId;
+  }
+
+  function loadTrendSnapshots(site) {
+    try {
+      var raw = localStorage.getItem(trendSnapshotKey(site));
+      var arr = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(arr)) { return []; }
+      var out = [];
+      arr.forEach(function (item) {
+        if (!item || typeof item !== 'object') { return; }
+        if (!isNum(item.at)) { return; }
+        out.push({
+          at: Number(item.at),
+          p: isNum(item.p) ? Number(item.p) : null,
+          d: isNum(item.d) ? Number(item.d) : null,
+          t: isNum(item.t) ? Number(item.t) : null
+        });
+      });
+      out.sort(function (a, b) { return a.at - b.at; });
+      return out.slice(-TREND_SNAPSHOT_MAX);
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function saveTrendSnapshots(site, list) {
+    try {
+      localStorage.setItem(trendSnapshotKey(site), JSON.stringify(list.slice(-TREND_SNAPSHOT_MAX)));
+    } catch (e) { /* 저장소를 쓸 수 없으면 이번 화면에서만 보임 */ }
+  }
+
+  function recordTrendSnapshot(site, snap) {
+    if (!site || !site.id || !snap) { return; }
+    var item = {
+      at: isNum(snap.at) ? Number(snap.at) : Date.now(),
+      p: isNum(snap.p) ? Number(snap.p) : null,
+      d: isNum(snap.d) ? Number(snap.d) : null,
+      t: isNum(snap.t) ? Number(snap.t) : null
+    };
+    if (item.p === null && item.d === null && item.t === null) { return; }
+    var list = loadTrendSnapshots(site);
+    var last = list.length ? list[list.length - 1] : null;
+    if (last && (item.at - last.at) < TREND_SNAPSHOT_MIN_INTERVAL_MS) {
+      list[list.length - 1] = item;
+    } else {
+      list.push(item);
+    }
+    saveTrendSnapshots(site, list);
+  }
+
+  function clearTrendSnapshots(site) {
+    try { localStorage.removeItem(trendSnapshotKey(site)); } catch (e) { /* 무시 */ }
+  }
+
+  /* 순수 인라인 SVG 차트 (외부 라이브러리 없음 · createElementNS 와 textContent 만 사용) */
+
+  function svgEl(tag, attrs) {
+    var node = document.createElementNS(SVG_NS, tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function (key) { node.setAttribute(key, String(attrs[key])); });
+    }
+    return node;
+  }
+
+  function trendNiceStep(maxValue, ticks) {
+    if (!(maxValue > 0)) { return 1; }
+    var rough = maxValue / ticks;
+    var mag = Math.pow(10, Math.floor(Math.log(rough) / Math.LN10));
+    var norm = rough / mag;
+    var mul = norm <= 1 ? 1 : (norm <= 2 ? 2 : (norm <= 2.5 ? 2.5 : (norm <= 5 ? 5 : 10)));
+    return mul * mag;
+  }
+
+  function trendTickText(v) {
+    if (!isNum(v)) { return ''; }
+    var n = Number(v);
+    var digits = Math.abs(n) >= 100 ? 0 : 1;
+    return n.toLocaleString('ko-KR', { maximumFractionDigits: digits });
+  }
+
+  function trendValueText(v, unit) {
+    if (!isNum(v)) { return '값 없음'; }
+    return fmt(v, unit === 'kWh' ? 1 : 2) + ' ' + unit;
+  }
+
+  function buildTrendBarChart(items, unit, onPick) {
+    var W = 760, H = 280, L = 56, R = 14, T = 16, B = 34;
+    var plotW = W - L - R;
+    var plotH = H - T - B;
+    var baseY = T + plotH;
+    var maxVal = 0;
+    items.forEach(function (it) {
+      if (isNum(it.value) && Number(it.value) > maxVal) { maxVal = Number(it.value); }
+    });
+    var step = trendNiceStep(maxVal > 0 ? maxVal : 1, 4);
+    var tickCount = Math.max(1, Math.ceil((maxVal > 0 ? maxVal : step) / step));
+    var top = step * tickCount;
+    var svg = svgEl('svg', { viewBox: '0 0 ' + W + ' ' + H, class: 'trend-svg', role: 'img', 'aria-label': '트렌드 막대그래프' });
+    for (var t = 0; t <= tickCount; t++) {
+      var val = step * t;
+      var gy = baseY - (plotH * (val / top));
+      svg.appendChild(svgEl('line', { x1: L, y1: gy.toFixed(1), x2: W - R, y2: gy.toFixed(1), class: 'trend-grid-line' }));
+      var yLabel = svgEl('text', { x: L - 8, y: (gy + 4).toFixed(1), 'text-anchor': 'end', class: 'trend-axis-text' });
+      yLabel.textContent = trendTickText(val);
+      svg.appendChild(yLabel);
+    }
+    var n = items.length;
+    if (!n) { return svg; }
+    var slot = plotW / n;
+    var barW = Math.max(2, Math.min(30, slot * 0.62));
+    var labelEvery = Math.max(1, Math.ceil(n / 12));
+    var bars = [];
+    for (var i = 0; i < n; i++) {
+      var it = items[i];
+      var cx = L + slot * (i + 0.5);
+      var hasVal = isNum(it.value);
+      var v = hasVal ? Math.max(0, Number(it.value)) : 0;
+      var h = top > 0 ? plotH * (v / top) : 0;
+      if (hasVal && h < 1.5) { h = 1.5; }
+      var bar = svgEl('rect', {
+        x: (cx - barW / 2).toFixed(1),
+        y: (baseY - h).toFixed(1),
+        width: barW.toFixed(1),
+        height: h.toFixed(1),
+        rx: Math.min(3, barW / 3).toFixed(1),
+        class: 'trend-bar' + (hasVal ? '' : ' null-bar')
+      });
+      svg.appendChild(bar);
+      bars.push(bar);
+      if (i % labelEvery === 0) {
+        var xText = svgEl('text', { x: cx.toFixed(1), y: (H - 10).toFixed(1), 'text-anchor': 'middle', class: 'trend-axis-text' });
+        xText.textContent = it.label;
+        svg.appendChild(xText);
+      }
+    }
+    for (var j = 0; j < n; j++) {
+      var hit = svgEl('rect', { x: (L + slot * j).toFixed(1), y: T.toFixed(1), width: slot.toFixed(1), height: plotH.toFixed(1), class: 'trend-hit' });
+      (function (idx, barNode) {
+        var activate = function () {
+          for (var b = 0; b < bars.length; b++) { bars[b].classList.remove('active'); }
+          if (barNode.classList) { barNode.classList.add('active'); }
+          if (onPick) { onPick(idx, items[idx]); }
+        };
+        hit.addEventListener('mouseenter', activate);
+        hit.addEventListener('click', activate);
+        hit.addEventListener('touchstart', activate, { passive: true });
+      })(j, bars[j]);
+      svg.appendChild(hit);
+    }
+    return svg;
+  }
+
+  function buildTrendLineChart(items, unit, onPick) {
+    var W = 760, H = 260, L = 56, R = 14, T = 16, B = 32;
+    var plotW = W - L - R;
+    var plotH = H - T - B;
+    var baseY = T + plotH;
+    var maxVal = 0;
+    items.forEach(function (it) {
+      if (isNum(it.value) && Number(it.value) > maxVal) { maxVal = Number(it.value); }
+    });
+    var step = trendNiceStep(maxVal > 0 ? maxVal : 1, 4);
+    var tickCount = Math.max(1, Math.ceil((maxVal > 0 ? maxVal : step) / step));
+    var top = step * tickCount;
+    var svg = svgEl('svg', { viewBox: '0 0 ' + W + ' ' + H, class: 'trend-svg', role: 'img', 'aria-label': '트렌드 선 그래프' });
+    for (var t = 0; t <= tickCount; t++) {
+      var val = step * t;
+      var gy = baseY - (plotH * (val / top));
+      svg.appendChild(svgEl('line', { x1: L, y1: gy.toFixed(1), x2: W - R, y2: gy.toFixed(1), class: 'trend-grid-line' }));
+      var yLabel = svgEl('text', { x: L - 8, y: (gy + 4).toFixed(1), 'text-anchor': 'end', class: 'trend-axis-text' });
+      yLabel.textContent = trendTickText(val);
+      svg.appendChild(yLabel);
+    }
+    var n = items.length;
+    if (!n) { return svg; }
+    var slot = plotW / n;
+    var labelEvery = Math.max(1, Math.ceil(n / 10));
+    var pts = [];
+    for (var i = 0; i < n; i++) {
+      var cx = L + slot * (i + 0.5);
+      if (i % labelEvery === 0) {
+        var xText = svgEl('text', { x: cx.toFixed(1), y: (H - 10).toFixed(1), 'text-anchor': 'middle', class: 'trend-axis-text' });
+        xText.textContent = items[i].label;
+        svg.appendChild(xText);
+      }
+      if (isNum(items[i].value)) {
+        var v = Math.max(0, Number(items[i].value));
+        pts.push({ i: i, x: cx, y: baseY - (plotH * (v / top)) });
+      }
+    }
+    if (pts.length >= 2) {
+      var dLine = 'M' + pts[0].x.toFixed(1) + ' ' + pts[0].y.toFixed(1);
+      for (var p = 1; p < pts.length; p++) { dLine += ' L' + pts[p].x.toFixed(1) + ' ' + pts[p].y.toFixed(1); }
+      var dArea = dLine + ' L' + pts[pts.length - 1].x.toFixed(1) + ' ' + baseY.toFixed(1) + ' L' + pts[0].x.toFixed(1) + ' ' + baseY.toFixed(1) + ' Z';
+      svg.appendChild(svgEl('path', { d: dArea, class: 'trend-area' }));
+      svg.appendChild(svgEl('path', { d: dLine, class: 'trend-line' }));
+    }
+    var dots = {};
+    for (var k = 0; k < pts.length; k++) {
+      var dot = svgEl('circle', { cx: pts[k].x.toFixed(1), cy: pts[k].y.toFixed(1), r: pts.length > 40 ? '2.5' : '3.5', class: 'trend-dot' });
+      svg.appendChild(dot);
+      dots[pts[k].i] = dot;
+    }
+    if (!pts.length) { return svg; }
+    for (var j = 0; j < n; j++) {
+      var nearest = pts[0].i;
+      for (var q = 1; q < pts.length; q++) {
+        if (Math.abs(pts[q].i - j) < Math.abs(nearest - j)) { nearest = pts[q].i; }
+      }
+      var hit = svgEl('rect', { x: (L + slot * j).toFixed(1), y: T.toFixed(1), width: slot.toFixed(1), height: plotH.toFixed(1), class: 'trend-hit' });
+      (function (pickIdx, dotNode) {
+        var activate = function () {
+          Object.keys(dots).forEach(function (key) { dots[key].classList.remove('active'); });
+          if (dotNode && dotNode.classList) { dotNode.classList.add('active'); }
+          if (onPick) { onPick(pickIdx, items[pickIdx]); }
+        };
+        hit.addEventListener('mouseenter', activate);
+        hit.addEventListener('click', activate);
+        hit.addEventListener('touchstart', activate, { passive: true });
+      })(nearest, dots[nearest]);
+      svg.appendChild(hit);
+    }
+    return svg;
+  }
+
+  function addTrendSummary(container, label, value, sub) {
+    var item = el('div', 'trend-sum-item');
+    item.appendChild(el('div', 'trend-sum-label', label));
+    item.appendChild(el('div', 'trend-sum-value', value));
+    if (sub) { item.appendChild(el('div', 'trend-sum-sub', sub)); }
+    container.appendChild(item);
+  }
+
+  function buildTrendTable(container, items, unit, columnTitle) {
+    var table = el('table', 'trend-table');
+    var thead = el('thead');
+    var hr = el('tr');
+    hr.appendChild(el('th', '', columnTitle));
+    hr.appendChild(el('th', '', '값 (' + unit + ')'));
+    thead.appendChild(hr);
+    table.appendChild(thead);
+    var tbody = el('tbody');
+    items.forEach(function (it) {
+      var tr = el('tr');
+      tr.appendChild(el('td', '', it.tip || it.label));
+      tr.appendChild(el('td', '', isNum(it.value) ? fmt(it.value, unit === 'kWh' ? 1 : 2) : '—'));
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    container.appendChild(table);
+  }
+
+  function prepareTrendSection(site) {
+    var isKaco = !!site && site.type === 'kaco_wms';
+    show($('trendKaco'), isKaco);
+    show($('trendSnapshot'), !isKaco);
+    if (!site) { return; }
+    if (isKaco) {
+      $('trendSub').textContent = 'KACO WMS 통계 · 기간 버튼으로 발전 추이를 봅니다';
+    } else {
+      $('trendSub').textContent = ((TYPE_LABELS[site.type] || site.type) + ' · 실시간 조회 누적 기록');
+      $('trendSnapshotNote').textContent = 'SMA WebBox · HD현대 H125 · 금비전자/REMS는 공개 프로토콜이 과거 날짜별 통계를 제공하지 않아 인버터에서 과거 그래프를 불러올 수 없습니다. 대신 이 브라우저가 실시간 조회에 성공할 때마다 시각·현재 출력·금일·누적을 저장해(최근 ' + TREND_SNAPSHOT_MAX + '건) 추이를 보여 줍니다. 비밀번호와 세션은 저장하지 않습니다.';
+    }
+  }
+
+  function updateTrendControls(site) {
+    var now = kstNowParts();
+    if (!trend.anchor) { trend.anchor = now; }
+    var period = trend.period;
+    var anchor = trend.anchor;
+    var box = $('trendPeriods');
+    if (box) {
+      var buttons = box.getElementsByTagName('button');
+      for (var i = 0; i < buttons.length; i++) {
+        var active = buttons[i].getAttribute('data-period') === period;
+        if (active) { buttons[i].classList.add('active'); } else { buttons[i].classList.remove('active'); }
+        buttons[i].setAttribute('aria-pressed', active ? 'true' : 'false');
+      }
+    }
+    $('trendAnchor').textContent = trendAnchorLabel(period, anchor);
+    $('trendPrev').disabled = !!trend.loading || !trendCanGoPrev(anchor);
+    $('trendNext').disabled = !!trend.loading || !trendCanGoNext(period, anchor, now);
+    $('trendRefresh').disabled = !!trend.loading;
+  }
+
+  function renderKacoTrend(site, items, unit, period, anchor) {
+    var wrap = $('trendChartWrap');
+    var summary = $('trendSummary');
+    var tableWrap = $('trendTable');
+    clear(wrap);
+    clear(summary);
+    clear(tableWrap);
+    var valid = 0;
+    var sum = 0;
+    var maxVal = null;
+    items.forEach(function (it) {
+      if (isNum(it.value)) {
+        var v = Number(it.value);
+        valid += 1;
+        sum += v;
+        if (maxVal === null || v > maxVal) { maxVal = v; }
+      }
+    });
+    if (!valid) {
+      setMessage($('trendMessage'), '선택한 기간에 표시할 통계가 없습니다. 인버터 SD카드에 해당 기간 자료가 없거나 통계 기능이 꺼져 있을 수 있습니다.', 'info');
+      $('trendTip').textContent = '—';
+    } else {
+      setMessage($('trendMessage'), '', '');
+      wrap.appendChild(buildTrendBarChart(items, unit, function (idx, item) {
+        $('trendTip').textContent = item.tip + ' · ' + trendValueText(item.value, unit);
+      }));
+      $('trendTip').textContent = '막대를 누르거나 마우스를 올리면 날짜·값이 표시됩니다.';
+    }
+    var digits = unit === 'kWh' ? 1 : 2;
+    addTrendSummary(summary, '합계', valid ? fmt(sum, digits) + ' ' + unit : '—', valid ? '관측 ' + valid + '개' : '');
+    addTrendSummary(summary, '평균', valid ? fmt(sum / valid, digits) + ' ' + unit : '—', '');
+    addTrendSummary(summary, '최대', maxVal !== null ? fmt(maxVal, digits) + ' ' + unit : '—', '');
+    var columnTitle = period === 'hour' ? '시각' : (period === 'day' ? '날짜' : (period === 'month' ? '월' : '연도'));
+    buildTrendTable(tableWrap, items, unit, columnTitle);
+    updateTrendControls(site);
+  }
+
+  function renderSnapshotTrend(site) {
+    if (!site || site.type === 'kaco_wms') { return; }
+    var list = loadTrendSnapshots(site);
+    var chartWrap = $('trendSnapshotChart');
+    var summary = $('trendSnapshotSummary');
+    clear(chartWrap);
+    clear(summary);
+    if (!list.length) {
+      $('trendSnapshotTip').textContent = '아직 저장된 기록이 없습니다. 실시간 조회가 성공할 때마다 자동으로 기록됩니다.';
+      addTrendSummary(summary, '현재 출력 (최신)', '—', '기록 0건');
+      addTrendSummary(summary, '금일 발전량 (최신)', '—', '');
+      addTrendSummary(summary, '누적 발전량 (최신)', '—', '');
+      return;
+    }
+    var items = [];
+    list.forEach(function (s) {
+      var p = kstPartsOf(s.at);
+      var dateText = p.year + '-' + pad2(p.month) + '-' + pad2(p.day);
+      var timeText = pad2(p.hour) + ':' + pad2(p.minute);
+      items.push({ label: timeText, tip: dateText + ' ' + timeText, value: s.p, d: s.d, t: s.t });
+    });
+    var withPower = 0;
+    items.forEach(function (it) { if (isNum(it.value)) { withPower += 1; } });
+    if (withPower) {
+      chartWrap.appendChild(buildTrendLineChart(items, 'kW', function (idx, item) {
+        var extra = '';
+        if (isNum(item.d)) { extra += ' · 금일 ' + fmt(item.d, 1) + ' kWh'; }
+        if (isNum(item.t)) { extra += ' · 누적 ' + fmt(item.t, 1) + ' kWh'; }
+        $('trendSnapshotTip').textContent = item.tip + ' · ' + fmt(item.value, 2) + ' kW' + extra;
+      }));
+    } else {
+      chartWrap.appendChild(el('div', 'trend-note', '현재 출력(kW) 기록이 없습니다.'));
+    }
+    var first = list[0];
+    var last = list[list.length - 1];
+    var firstText = items[0].tip;
+    var lastText = items[items.length - 1].tip;
+    $('trendSnapshotTip').textContent = '기록 ' + list.length + '건 · ' + firstText + ' ~ ' + lastText + ' · 점을 누르면 값이 표시됩니다.';
+    addTrendSummary(summary, '현재 출력 (최신)', isNum(last.p) ? fmt(last.p, 2) + ' kW' : '—', lastText + ' 기록');
+    var dDelta = (isNum(first.d) && isNum(last.d)) ? Number(last.d) - Number(first.d) : null;
+    addTrendSummary(summary, '금일 발전량 (최신)', isNum(last.d) ? fmt(last.d, 1) + ' kWh' : '—',
+      isNum(dDelta) ? ('기록 시작 대비 ' + (dDelta >= 0 ? '+' : '') + fmt(dDelta, 1) + ' kWh') : '');
+    var tDelta = (isNum(first.t) && isNum(last.t)) ? Number(last.t) - Number(first.t) : null;
+    addTrendSummary(summary, '누적 발전량 (최신)', isNum(last.t) ? fmt(last.t, 1) + ' kWh' : '—',
+      isNum(tDelta) ? ('기록 시작 대비 ' + (tDelta >= 0 ? '+' : '') + fmt(tDelta, 1) + ' kWh') : '');
+  }
+
+  function resetTrendForSite(site) {
+    trend.seq += 1;
+    trend.loading = false;
+    trend.data = null;
+    trend.anchor = kstNowParts();
+    prepareTrendSection(site);
+    clear($('trendChartWrap'));
+    clear($('trendSummary'));
+    clear($('trendTable'));
+    clear($('trendSnapshotChart'));
+    clear($('trendSnapshotSummary'));
+    $('trendTip').textContent = '—';
+    $('trendSnapshotTip').textContent = '—';
+    if (site.type === 'kaco_wms') {
+      setMessage($('trendMessage'), '실시간 조회 중...', 'info');
+      updateTrendControls(site);
+    } else {
+      setMessage($('trendMessage'), '', '');
+      renderSnapshotTrend(site);
+    }
+  }
+
+  async function trendQueryKaco(site, command, args, force) {
+    var body = { type: 'kaco_wms', host: site.host, port: site.port, command: command, args: args };
+    if (force) { body.force = true; }
+    return api('/api/solarview/query', { method: 'POST', body: body });
+  }
+
+  async function loadTrend(force) {
+    var site = findSite(state.activeSiteId);
+    if (!site || site.type !== 'kaco_wms') { return; }
+    var now = kstNowParts();
+    if (!trend.anchor) { trend.anchor = now; }
+    var seq = trend.seq + 1;
+    trend.seq = seq;
+    var period = trend.period;
+    var anchor = { year: trend.anchor.year, month: trend.anchor.month, day: trend.anchor.day };
+    trend.loading = true;
+    trend.data = null;
+    setMessage($('trendMessage'), '통계를 불러오는 중...', 'info');
+    clear($('trendChartWrap'));
+    clear($('trendSummary'));
+    clear($('trendTable'));
+    $('trendTip').textContent = '불러오는 중...';
+    updateTrendControls(site);
+
+    var items = [];
+    var unit = 'kWh';
+    try {
+      if (period === 'hour') {
+        unit = 'kW';
+        var resHour = await trendQueryKaco(site, 27, [TREND_KACO_GROUP, anchor.year, anchor.month, anchor.day], force);
+        if (seq !== trend.seq) { return; }
+        var points = (resHour && resHour.available && Array.isArray(resHour.points)) ? resHour.points : [];
+        var dateText = anchor.year + '-' + pad2(anchor.month) + '-' + pad2(anchor.day);
+        points.forEach(function (p) {
+          var hh = pad2(Number(p.hour) || 0);
+          var mm = pad2(Number(p.minute) || 0);
+          items.push({ label: hh + ':' + mm, tip: dateText + ' ' + hh + ':' + mm, value: isNum(p.value) ? Number(p.value) : null });
+        });
+      } else if (period === 'day') {
+        var days = daysInMonth(anchor.year, anchor.month);
+        var lastDay = (anchor.year === now.year && anchor.month === now.month) ? now.day : days;
+        for (var d = 1; d <= lastDay; d++) {
+          if (seq !== trend.seq) { return; }
+          setMessage($('trendMessage'), '일별 합계 불러오는 중… (' + d + '/' + lastDay + ')', 'info');
+          var resDay = await trendQueryKaco(site, 28, [TREND_KACO_GROUP, anchor.year, anchor.month, d], force);
+          if (seq !== trend.seq) { return; }
+          items.push({
+            label: String(d) + '일',
+            tip: anchor.year + '-' + pad2(anchor.month) + '-' + pad2(d),
+            value: (resDay && resDay.available && isNum(resDay.value)) ? Number(resDay.value) : null
+          });
+        }
+      } else if (period === 'month') {
+        var lastMonth = anchor.year === now.year ? now.month : 12;
+        for (var m = 1; m <= lastMonth; m++) {
+          if (seq !== trend.seq) { return; }
+          setMessage($('trendMessage'), '월별 합계 불러오는 중… (' + m + '/' + lastMonth + ')', 'info');
+          var resMonth = await trendQueryKaco(site, 29, [TREND_KACO_GROUP, anchor.year, m, 1], force);
+          if (seq !== trend.seq) { return; }
+          items.push({
+            label: m + '월',
+            tip: anchor.year + '년 ' + m + '월',
+            value: (resMonth && resMonth.available && isNum(resMonth.value)) ? Number(resMonth.value) : null
+          });
+        }
+      } else {
+        var startYear = trendYearStart(anchor.year);
+        var totalSteps = 0;
+        for (var y0 = startYear; y0 <= anchor.year; y0++) {
+          totalSteps += (y0 === now.year) ? now.month : 12;
+        }
+        var doneSteps = 0;
+        for (var y = startYear; y <= anchor.year; y++) {
+          var maxMonth = (y === now.year) ? now.month : 12;
+          var yearSum = 0;
+          var yearAny = false;
+          for (var mm = 1; mm <= maxMonth; mm++) {
+            if (seq !== trend.seq) { return; }
+            doneSteps += 1;
+            setMessage($('trendMessage'), '연별 합계 불러오는 중… (' + doneSteps + '/' + totalSteps + ')', 'info');
+            var resYear = await trendQueryKaco(site, 29, [TREND_KACO_GROUP, y, mm, 1], force);
+            if (seq !== trend.seq) { return; }
+            if (resYear && resYear.available && isNum(resYear.value)) {
+              yearSum += Number(resYear.value);
+              yearAny = true;
+            }
+          }
+          items.push({ label: y + '년', tip: y + '년 합계', value: yearAny ? yearSum : null });
+        }
+      }
+      if (seq !== trend.seq) { return; }
+      trend.loading = false;
+      trend.data = { period: period, anchor: anchor, unit: unit, items: items };
+      renderKacoTrend(site, items, unit, period, anchor);
+    } catch (e) {
+      if (seq !== trend.seq) { return; }
+      trend.loading = false;
+      setMessage($('trendMessage'), (e && e.message) ? e.message : '통계를 불러오지 못했습니다.', 'error');
+      $('trendTip').textContent = '—';
+      updateTrendControls(site);
+    }
+  }
+
+  $('trendPeriods').addEventListener('click', function (event) {
+    var target = event.target;
+    while (target && target !== this && !(target.getAttribute && target.getAttribute('data-period'))) {
+      target = target.parentNode;
+    }
+    if (!target || target === this) { return; }
+    var period = target.getAttribute('data-period');
+    if (!period || !TREND_PERIOD_LABELS[period] || period === trend.period) { return; }
+    trend.period = period;
+    trend.anchor = kstNowParts();
+    loadTrend(false);
+  });
+
+  $('trendPrev').addEventListener('click', function () {
+    if (trend.loading) { return; }
+    var anchor = trend.anchor || kstNowParts();
+    if (!trendCanGoPrev(anchor)) { return; }
+    trend.anchor = shiftTrendAnchor(anchor, trend.period, -1);
+    loadTrend(false);
+  });
+
+  $('trendNext').addEventListener('click', function () {
+    if (trend.loading) { return; }
+    var now = kstNowParts();
+    var anchor = trend.anchor || now;
+    if (!trendCanGoNext(trend.period, anchor, now)) { return; }
+    trend.anchor = shiftTrendAnchor(anchor, trend.period, 1);
+    loadTrend(false);
+  });
+
+  $('trendRefresh').addEventListener('click', function () { loadTrend(true); });
+
+  $('trendSnapshotClear').addEventListener('click', function () {
+    var site = findSite(state.activeSiteId);
+    if (!site) { return; }
+    if (!window.confirm('이 발전소의 조회 누적 기록을 지울까요?')) { return; }
+    clearTrendSnapshots(site);
+    renderSnapshotTrend(site);
+  });
+
+  /* ---------------------------- 내 발전소 전체 요약 바 (상단) ---------------------------- */
+
+  function siteStatsLine(site) {
+    var stats = el('div', 'site-stats');
+    var s = siteSummaries[site.id];
+    if (!s || s.phase === 'loading') {
+      stats.appendChild(el('span', 'badge gray', '조회 중…'));
+      return stats;
+    }
+    if (s.phase === 'error') {
+      stats.appendChild(el('span', 'badge gray', '응답없음'));
+      stats.appendChild(el('span', 'site-stats-text', '연결·응답 오류'));
+      return stats;
+    }
+    var badgeClass = s.kind === 'bad' ? 'bad' : (s.kind === 'good' ? 'good' : 'warn');
+    stats.appendChild(el('span', 'badge ' + badgeClass, s.statusText || '상태'));
+    stats.appendChild(el('span', 'site-stats-text', fmt(s.powerKw, 2) + ' kW · 금일 ' + fmtKwh(s.todayKwh, 1)));
+    return stats;
+  }
+
+  function siteSummaryFromKaco(result) {
+    var st = result.status || {};
+    var yd = result.yield || {};
+    var level = Number(st.fault_level || 0);
+    return {
+      powerKw: isNum(st.pv_power_kw) ? Number(st.pv_power_kw) : null,
+      todayKwh: isNum(yd.today_kwh) ? Number(yd.today_kwh) : null,
+      totalKwh: isNum(yd.total_kwh) ? Number(yd.total_kwh) : null,
+      kind: level >= 2 ? 'bad' : (level === 1 ? 'warn' : 'good'),
+      statusText: level >= 2 ? '고장' : (level === 1 ? '주의' : '정상')
+    };
+  }
+
+  function siteSummaryFromSma(result) {
+    var overviewResult = result.overviewResult || {};
+    var channels = smaChannels(overviewResult.overview);
+    var powerKw = smaToKw(smaChannelByMeta(channels, ['GriPwr', 'Pac']));
+    var todayKwh = smaToKwh(smaChannelByMeta(channels, ['GriEgyTdy', 'E-Tdy']));
+    var totalKwh = smaToKwh(smaChannelByMeta(channels, ['GriEgyTot', 'E-Total']));
+    var statusValue = (smaChannelByMeta(channels, ['OpStt']) || {}).value || '';
+    var message = (smaChannelByMeta(channels, ['Msg']) || {}).value || '';
+    var st = smaStatusText({ powerKw: powerKw, todayKwh: todayKwh, totalKwh: totalKwh, status: statusValue, message: message });
+    var kind = 'warn';
+    var text = '대기';
+    if (st.cls === 'good') { kind = 'good'; text = '정상'; }
+    else if (st.text === '이상') { kind = 'bad'; text = '고장'; }
+    else if (st.text === '정지') { kind = 'warn'; text = '정지'; }
+    else if (st.text === '메시지 있음') { kind = 'warn'; text = '주의'; }
+    return { powerKw: powerKw, todayKwh: todayKwh, totalKwh: totalKwh, kind: kind, statusText: text };
+  }
+
+  function siteSummaryFromChint(result) {
+    var st = result.status || {};
+    var mode = Number(st.mode || 0);
+    var isFault = (mode & 0x8000) !== 0;
+    var isCheck = (mode & 0x4000) !== 0;
+    return {
+      powerKw: isNum(st.pacKw) ? Number(st.pacKw) : null,
+      todayKwh: isNum(st.dailyKwh) ? Number(st.dailyKwh) : null,
+      totalKwh: isNum(st.totalKwh) ? Number(st.totalKwh) : null,
+      kind: isFault ? 'bad' : (isCheck ? 'warn' : 'good'),
+      statusText: isFault ? '고장' : (isCheck ? '주의' : '정상')
+    };
+  }
+
+  function siteSummaryFromRems(site, result) {
+    var st = result.status || {};
+    var daily = remsDailyUpdate(site, st);
+    var isFault = !!st.isFault;
+    var isOperating = st.isOperating !== false;
+    return {
+      powerKw: isNum(st.outputPowerKw) ? Number(st.outputPowerKw) : null,
+      todayKwh: isNum(daily.dailyKwh) ? Number(daily.dailyKwh) : null,
+      totalKwh: isNum(st.totalKwh) ? Number(st.totalKwh) : null,
+      kind: isFault ? 'bad' : (isOperating ? 'good' : 'warn'),
+      statusText: isFault ? '고장' : (isOperating ? '정상' : '대기')
+    };
+  }
+
+  async function fetchSiteSummary(site, force) {
+    if (site.type === 'sma_webbox') {
+      var smaBase = { type: 'sma_webbox', host: site.host, port: site.port, password: site.password || '' };
+      if (force) { smaBase.force = true; }
+      var overviewMap = await api('/api/solarview/query', { method: 'POST', body: Object.assign({}, smaBase, { proc: 'GetPlantOverview' }) });
+      return siteSummaryFromSma({ overviewResult: overviewMap.result || {} });
+    }
+    if (site.type === 'hyundaiChint') {
+      var chintBody = {
+        type: 'hyundaiChint', host: site.host, port: site.port,
+        unitId: site.unitId || 1, modbusTransport: site.modbusTransport || 'rtuOverTcp'
+      };
+      if (force) { chintBody.force = true; }
+      var chintRes = await api('/api/solarview/query', { method: 'POST', body: chintBody });
+      return siteSummaryFromChint({ status: chintRes.status || {} });
+    }
+    if (site.type === 'rems') {
+      var remsBody = { type: 'rems', host: site.host, port: site.port, stationId: site.unitId || 1 };
+      if (force) { remsBody.force = true; }
+      var remsRes = await api('/api/solarview/query', { method: 'POST', body: remsBody });
+      return siteSummaryFromRems(site, { status: remsRes.status || {} });
+    }
+    var kacoBase = { type: 'kaco_wms', host: site.host, port: site.port };
+    if (force) { kacoBase.force = true; }
+    var kacoResults = await Promise.all([
+      api('/api/solarview/query', { method: 'POST', body: Object.assign({}, kacoBase, { command: 1 }) }),
+      api('/api/solarview/query', { method: 'POST', body: Object.assign({}, kacoBase, { command: 100 }) })
+    ]);
+    return siteSummaryFromKaco({ status: kacoResults[0].status || {}, yield: kacoResults[1].yield || {} });
+  }
+
+  function renderOverview() {
+    var bar = $('overviewBar');
+    if (!bar) { return; }
+    if (!state.sites.length) {
+      show(bar, false);
+      return;
+    }
+    show(bar, true);
+    var totalPower = 0;
+    var hasPower = false;
+    var totalToday = 0;
+    var hasToday = false;
+    var counts = { good: 0, bad: 0, warn: 0, error: 0 };
+    var pending = 0;
+    state.sites.forEach(function (site) {
+      var s = siteSummaries[site.id];
+      if (!s || s.phase === 'loading') { pending += 1; return; }
+      if (s.phase === 'error') { counts.error += 1; return; }
+      if (isNum(s.powerKw)) { totalPower += Number(s.powerKw); hasPower = true; }
+      if (isNum(s.todayKwh)) { totalToday += Number(s.todayKwh); hasToday = true; }
+      if (s.kind === 'bad') { counts.bad += 1; }
+      else if (s.kind === 'warn') { counts.warn += 1; }
+      else { counts.good += 1; }
+    });
+    $('overviewPower').textContent = (hasPower ? fmt(totalPower, 2) : '—') + ' kW';
+    $('overviewToday').textContent = hasToday ? fmtKwh(totalToday, 1) : '— kWh';
+    $('overviewCounts').textContent = '정상 ' + counts.good + ' · 고장 ' + counts.bad + ' · 주의 ' + counts.warn + ' · 오류 ' + counts.error;
+    $('overviewStatus').textContent = '전체 ' + state.sites.length + '개소' + (overview.loading ? ' · 조회 중…' : ' · 최근 집계 ' + kstTimeString());
+    $('overviewRefresh').disabled = !!overview.loading;
+    if (overview.loading) {
+      setMessage($('overviewMessage'), '전체 발전소 상태를 조회하는 중… (남은 ' + pending + '개소)', 'info');
+    } else {
+      setMessage($('overviewMessage'), '', '');
+    }
+  }
+
+  async function refreshAllSites(force) {
+    var sites = state.sites.slice();
+    var seq = overview.seq + 1;
+    overview.seq = seq;
+    overview.loading = sites.length > 0;
+    siteSummaries = {};
+    sites.forEach(function (site) { siteSummaries[site.id] = { phase: 'loading' }; });
+    renderOverview();
+    renderSiteList();
+    if (!sites.length) { return; }
+    var nextIndex = 0;
+    var CONCURRENCY = 3;
+    async function worker() {
+      while (nextIndex < sites.length) {
+        if (seq !== overview.seq) { return; }
+        var site = sites[nextIndex];
+        nextIndex += 1;
+        try {
+          var summary = await fetchSiteSummary(site, force);
+          if (seq !== overview.seq) { return; }
+          siteSummaries[site.id] = Object.assign({ phase: 'done' }, summary);
+          if (site.type !== 'kaco_wms') {
+            recordTrendSnapshot(site, { at: Date.now(), p: summary.powerKw, d: summary.todayKwh, t: summary.totalKwh });
+          }
+        } catch (e) {
+          if (seq !== overview.seq) { return; }
+          siteSummaries[site.id] = { phase: 'error', kind: 'error', statusText: '응답없음', error: (e && e.message) ? e.message : '조회 실패' };
+        }
+        renderOverview();
+        renderSiteList();
+      }
+    }
+    var workers = [];
+    for (var w = 0; w < Math.min(CONCURRENCY, sites.length); w++) { workers.push(worker()); }
+    await Promise.all(workers);
+    if (seq !== overview.seq) { return; }
+    overview.loading = false;
+    renderOverview();
+    renderSiteList();
+    var activeSite = findSite(state.activeSiteId);
+    if (activeSite && activeSite.type !== 'kaco_wms' && siteSummaries[activeSite.id] && siteSummaries[activeSite.id].phase === 'done') {
+      renderSnapshotTrend(activeSite);
+    }
+  }
+
+  $('overviewRefresh').addEventListener('click', function () { refreshAllSites(true); });
 
   /* ---------------------------- KACO WMS ---------------------------- */
 
@@ -7144,6 +8623,7 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
     rawLines.push('[dio_bits] ' + JSON.stringify(st.dio_bits || {}));
     rawLines.push('[yield] ' + JSON.stringify(yd));
     $('rawLog').textContent = rawLines.join('\n');
+    return { at: Date.now(), p: st.pv_power_kw, d: yd.today_kwh, t: yd.total_kwh };
   }
 
   function dioText(bits) {
@@ -7365,6 +8845,7 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
     } catch (e) { rawText = '(JSON 변환 실패)'; }
     if (rawText.length > 6000) { rawText = rawText.slice(0, 6000) + '\n... (이하 생략)'; }
     $('rawLog').textContent = rawText || '—';
+    return { at: Date.now(), p: powerKw, d: todayKwh, t: totalKwh };
   }
 
   /* ---------------------------- HD현대 H125 (Chint CPS Modbus) ---------------------------- */
@@ -7436,6 +8917,7 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
     lines.push('[mode] ' + (st.modeHex || '—') + ' · ' + (st.modeLabel || '—'));
     lines.push('[deviceType] ' + (st.deviceType === undefined ? '—' : st.deviceType));
     $('rawLog').textContent = lines.join('\n');
+    return { at: Date.now(), p: st.pacKw, d: st.dailyKwh, t: st.totalKwh };
   }
 
   /* ---------------------------- 금비전자 / REMS ---------------------------- */
@@ -7529,20 +9011,20 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
     lines.push('[REMS dataHex] ' + (st.dataHex || '(없음)'));
     lines.push('[fault] ' + (st.faultHex || '—') + ' · ' + (st.faultLabels || []).join(', '));
     $('rawLog').textContent = lines.join('\n');
+    return { at: Date.now(), p: st.outputPowerKw, d: daily.dailyKwh, t: st.totalKwh };
   }
 
   /* ---------------------------- 렌더 분기 ---------------------------- */
 
   function renderResult(site, result) {
     if (site.type === 'sma_webbox') {
-      renderSma(site, result);
+      return renderSma(site, result);
     } else if (site.type === 'hyundaiChint') {
-      renderChint(site, result);
+      return renderChint(site, result);
     } else if (site.type === 'rems') {
-      renderRems(site, result);
-    } else {
-      renderKaco(site, result);
+      return renderRems(site, result);
     }
+    return renderKaco(site, result);
   }
 
   /* ---------------------------- 시작 ---------------------------- */
@@ -8898,7 +10380,7 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
         return self._send_json(result, 200)
 
     def _handle_admin_solarview_post(self, pathname, data, admin_password):
-        """POST /admin/solarview/(list|update|sites|query) — 관리자 비밀번호 필수."""
+        """POST /admin/solarview/(list|update|sites|query|subscription) — 관리자 비밀번호 필수."""
         data = dict(data)
         provided = (self.headers.get("X-Admin-Password") or "").strip()
         if not provided:
@@ -8925,7 +10407,12 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
                 out = []
                 for item in users:
                     info = solarview_public_info(item)
-                    info["siteCount"] = int(counts.get(info["username"], 0))
+                    site_count = int(counts.get(info["username"], 0))
+                    info["siteCount"] = site_count
+                    # 연납 요금 — 1개소 50,000원 / 추가 1개소당 45,000원(VAT 별도), 0개소면 0원
+                    annual_fee = solarview_annual_fee_ex_vat(site_count)
+                    info["annualFeeExVat"] = annual_fee
+                    info["annualFeeIncVat"] = solarview_annual_fee_inc_vat(annual_fee)
                     out.append(info)
                 return self._send_json({"ok": True, "count": len(out), "users": out}, 200)
             if pathname == ADMIN_SOLARVIEW_UPDATE_PATH:
@@ -8933,9 +10420,33 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
                 user = solarview_set_active(data.get("username"), active)
                 info = solarview_public_info(user)
                 info["ok"] = True
-                info["siteCount"] = len(solarview_sites_list(info["username"]))
+                site_count = len(solarview_sites_list(info["username"]))
+                info["siteCount"] = site_count
+                annual_fee = solarview_annual_fee_ex_vat(site_count)
+                info["annualFeeExVat"] = annual_fee
+                info["annualFeeIncVat"] = solarview_annual_fee_inc_vat(annual_fee)
                 safe_log(
                     "POST /admin/solarview/update username=%s active=%s" % (info["username"], active),
+                    get_token_secret(),
+                    admin_password,
+                    get_key(),
+                    get_kepco_key(),
+                    get_supabase_service_key(),
+                )
+                return self._send_json(info, 200)
+            if pathname == ADMIN_SOLARVIEW_SUBSCRIPTION_PATH:
+                # 이용 만료일 설정 — extend_year(+1년 연장) · set_date(지정 날짜) · clear(해제=무제한)
+                user = solarview_set_subscription(data)
+                info = solarview_public_info(user)
+                site_count = len(solarview_sites_list(info["username"]))
+                annual_fee = solarview_annual_fee_ex_vat(site_count)
+                info["ok"] = True
+                info["siteCount"] = site_count
+                info["annualFeeExVat"] = annual_fee
+                info["annualFeeIncVat"] = solarview_annual_fee_inc_vat(annual_fee)
+                safe_log(
+                    "POST /admin/solarview/subscription username=%s expiresAt=%s"
+                    % (info["username"], info.get("expiresAt")),
                     get_token_secret(),
                     admin_password,
                     get_key(),
