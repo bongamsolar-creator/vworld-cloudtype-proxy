@@ -83,6 +83,8 @@ VWorld 프록시 서버 (클라우드타입 Cloudtype 배포용)
   POST /api/solarview/query                                 솔라뷰 인버터 조회 중계(sv_ 세션 인증 · 기존 inverter_query 재사용)
   POST /admin/solarview/list                                솔라뷰 회원 목록(관리자 비밀번호 필요)
   POST /admin/solarview/update                              솔라뷰 회원 활성/비활성 토글(관리자 비밀번호 필요)
+  POST /admin/solarview/sites                               솔라뷰 회원 등록 발전소 목록(관리자 비밀번호 필요 · 읽기 전용)
+  POST /admin/solarview/query                               솔라뷰 회원 등록 발전소 실시간 조회(관리자 비밀번호 필요 · 읽기 전용 · 기존 inverter_query 재사용)
   GET /req/address                                          주소→좌표 (지오코딩)
   GET /req/data                                             2D 데이터 GetFeature (지적도·용도지역)
   GET /ned/data/ladfrlList                                  토지임야목록 (토지대장 면적)
@@ -196,7 +198,15 @@ ADMIN_ACCOUNTS_PATHS = frozenset({
 # 솔라뷰(SolarView) 회원 관리(관리자 페이지 섹션 전용)
 ADMIN_SOLARVIEW_LIST_PATH = "/admin/solarview/list"
 ADMIN_SOLARVIEW_UPDATE_PATH = "/admin/solarview/update"
-ADMIN_SOLARVIEW_PATHS = frozenset({ADMIN_SOLARVIEW_LIST_PATH, ADMIN_SOLARVIEW_UPDATE_PATH})
+# 관리자 읽기 전용 발전소 열람(등록 목록·실시간 조회) — 수정·삭제 경로는 두지 않는다.
+ADMIN_SOLARVIEW_SITES_PATH = "/admin/solarview/sites"
+ADMIN_SOLARVIEW_QUERY_PATH = "/admin/solarview/query"
+ADMIN_SOLARVIEW_PATHS = frozenset({
+    ADMIN_SOLARVIEW_LIST_PATH,
+    ADMIN_SOLARVIEW_UPDATE_PATH,
+    ADMIN_SOLARVIEW_SITES_PATH,
+    ADMIN_SOLARVIEW_QUERY_PATH,
+})
 ADMIN_POST_PATHS = (
     frozenset({ADMIN_ISSUE_PATH, ADMIN_STATS_PATH}) | ADMIN_ACCOUNTS_PATHS | ADMIN_SOLARVIEW_PATHS
 )
@@ -2205,6 +2215,20 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
  .badge.warn { background:rgba(255,196,90,0.18); color:#ffc45a; }
  .badge.bad { background:rgba(255,138,138,0.2); color:#ff8a8a; }
  #accountTable tr.pending-row td { background:rgba(255,196,90,0.07); }
+ .sv-sites-head { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
+ .sv-sites-head h3 { font-size:15px; margin:0; color:#dbe9f8; }
+ .sv-sites-head h3 .hint { font-size:11.5px; color:#7f97ae; font-weight:400; }
+ .site-card { background:#0f2033; border:1px solid rgba(255,255,255,0.09); border-radius:14px; padding:13px 14px; margin-top:10px; }
+ .site-head { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+ .site-name { font-size:14.5px; font-weight:800; color:#fff; }
+ .site-meta { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:12px; color:#9fb3c8; }
+ .site-info { margin-top:6px; font-size:12.5px; color:#b9cbe0; line-height:1.6; word-break:break-word; }
+ .site-card .btn-row { margin-top:10px; }
+ .site-result { margin-top:10px; }
+ .site-kv { display:grid; grid-template-columns:repeat(auto-fit, minmax(118px, 1fr)); gap:8px 12px; }
+ .site-kv .k { font-size:11.5px; color:#8fa7bf; margin-bottom:2px; }
+ .site-kv .v { font-size:14px; font-weight:800; color:#fff; word-break:break-word; }
+ .site-kv .sub { font-size:11.5px; color:#9fb3c8; font-weight:400; margin-top:2px; }
 </style>
 </head>
 <body>
@@ -2327,6 +2351,19 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
       </table>
     </div>
     <div id="svUserEmpty" class="empty" style="display:none;">아직 가입한 솔라뷰 회원이 없습니다.</div>
+  </div>
+
+  <div class="panel" id="svSitesPanel" style="display:none;">
+    <div class="sv-sites-head">
+      <h3>🔍 발전소 보기 <span class="hint" id="svSitesTarget"></span></h3>
+      <div class="btn-row">
+        <button class="primary" id="svSitesReload">전체 새로고침</button>
+        <button id="svSitesClose">닫기</button>
+      </div>
+    </div>
+    <div class="note" style="margin-top:6px;">관리자 <b>읽기 전용</b> 화면입니다. 회원이 저장한 발전소 정보와 실시간 모니터링 값만 볼 수 있고, 발전소 추가·수정·삭제는 할 수 없습니다. 회원 비밀번호·세션 토큰·장비 비밀번호는 표시하지 않습니다.</div>
+    <div id="svSitesMessage" class="message"></div>
+    <div id="svSitesList"></div>
   </div>
 
   <div class="note">· 토큰은 발급일 기준 지정한 일수 뒤 날짜의 23:59:59(한국시간)까지 유효합니다.<br>· 서버에 TOKEN_SECRET 이 설정된 경우에만 데이터 요청에 토큰이 필요합니다.<br>· 토큰을 잃어버리면 같은 기간으로 새로 발급받고, 기존 토큰은 서버의 REVOKED_TOKENS 로 차단할 수 있습니다.<br>· 계정에 연결된 이용 토큰이 만료돼도 시공사는 <b>시공사 로그인</b> 후 새 이용 토큰을 충전해 계속 쓸 수 있고, 발전소 목록은 계정에 보관됩니다.</div>
@@ -2757,10 +2794,17 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
       addCell(row, item.createdAt || '-', 'mono');
       addCell(row, item.lastLoginAt || '-', 'mono');
       var actionCell = addCell(row, '');
+      var actions = document.createElement('div');
+      actions.className = 'btn-row';
       var activeBtn = document.createElement('button');
       activeBtn.textContent = item.active ? '비활성화' : '활성화';
       activeBtn.addEventListener('click', function () { toggleSolarviewUser(item); });
-      actionCell.appendChild(activeBtn);
+      actions.appendChild(activeBtn);
+      var sitesBtn = document.createElement('button');
+      sitesBtn.textContent = '발전소 보기';
+      sitesBtn.addEventListener('click', function () { openSolarviewSites(item, false); });
+      actions.appendChild(sitesBtn);
+      actionCell.appendChild(actions);
       svUserBody.appendChild(row);
     });
     svUserTable.style.display = (users && users.length) ? '' : 'none';
@@ -2793,6 +2837,349 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
     }
   }
   svReload.addEventListener('click', loadSolarviewUsers);
+
+  // ----- 관리자 읽기 전용: 솔라뷰 회원 발전소 보기 -----
+  var svSitesPanel = document.getElementById('svSitesPanel');
+  var svSitesTarget = document.getElementById('svSitesTarget');
+  var svSitesReload = document.getElementById('svSitesReload');
+  var svSitesClose = document.getElementById('svSitesClose');
+  var svSitesMessage = document.getElementById('svSitesMessage');
+  var svSitesList = document.getElementById('svSitesList');
+  var svSitesState = { user: null, sites: [], cards: [], seq: 0 };
+  var SV_SITE_TYPE_LABELS = {
+    kaco_wms: 'KACO WMS',
+    sma_webbox: 'SMA WebBox',
+    hyundaiChint: 'HD현대 H125',
+    rems: '금비전자·REMS'
+  };
+  function setSvSitesMessage(text, kind) {
+    svSitesMessage.textContent = text || '';
+    svSitesMessage.className = 'message' + (kind ? ' ' + kind : '');
+  }
+  function svNum(v) {
+    if (v === null || v === undefined || v === '') { return null; }
+    var n = Number(v);
+    return isFinite(n) ? n : null;
+  }
+  function svFixed(v, digits) {
+    var n = svNum(v);
+    return n === null ? '—' : n.toFixed(digits);
+  }
+  function svKwh(v, digits) {
+    var n = svNum(v);
+    return n === null ? '—' : n.toFixed(digits) + ' kWh';
+  }
+  function svSiteUnitText(site) {
+    if (site.type === 'hyundaiChint') {
+      return 'Unit ID ' + (site.unitId != null ? site.unitId : 1) + ' · ' + (site.modbusTransport === 'modbusTcp' ? 'Modbus TCP' : 'RTU over TCP');
+    }
+    if (site.type === 'rems') { return '국번 ' + (site.unitId != null ? site.unitId : 1); }
+    return '—';
+  }
+  function svAddKv(grid, label, value, sub, color) {
+    var box = document.createElement('div');
+    var k = document.createElement('div');
+    k.className = 'k';
+    k.textContent = label;
+    var v = document.createElement('div');
+    v.className = 'v';
+    v.textContent = value;
+    if (color) { v.style.color = color; }
+    box.appendChild(k);
+    box.appendChild(v);
+    if (sub) {
+      var s = document.createElement('div');
+      s.className = 'sub';
+      s.textContent = sub;
+      box.appendChild(s);
+    }
+    grid.appendChild(box);
+  }
+  function showSiteResult(box, info, errorText) {
+    clearChildren(box);
+    if (errorText) {
+      var msg = document.createElement('div');
+      msg.className = 'message error';
+      msg.style.marginTop = '0';
+      msg.textContent = '조회 오류: ' + errorText;
+      box.appendChild(msg);
+      return;
+    }
+    var grid = document.createElement('div');
+    grid.className = 'site-kv';
+    svAddKv(grid, '현재 출력', info.power, info.powerSub, '');
+    svAddKv(grid, '금일', info.today, info.todaySub, '');
+    svAddKv(grid, '누적', info.total, '', '');
+    svAddKv(grid, '상태', info.status, info.statusSub, info.statusColor);
+    svAddKv(grid, '고장 여부', info.fault, '', info.faultColor);
+    svAddKv(grid, '조회 시각', info.fetchedAt || '—', info.cached ? '20초 캐시' : '', '');
+    box.appendChild(grid);
+  }
+  function svParseKaco(stData, ydData) {
+    var s = (stData && stData.status) || {};
+    var y = (ydData && ydData.yield) || {};
+    var level = Number(s.fault_level || 0);
+    var faultIds = Array.isArray(s.fault_ids) ? s.fault_ids : [];
+    return {
+      power: svFixed(s.pv_power_kw, 2) + ' kW',
+      powerSub: '계통 ' + svFixed(s.grid_power_kw, 2) + ' kW',
+      today: svKwh(y.today_kwh, 1),
+      total: svKwh(y.total_kwh, 1),
+      status: level >= 2 ? '고장' : (level === 1 ? '주의' : '정상'),
+      statusSub: s.product_info || '',
+      statusColor: level >= 2 ? '#ff8a8a' : (level === 1 ? '#ffc45a' : '#7ddc9a'),
+      fault: faultIds.length ? ('있음 · 코드 ' + faultIds.join(', ')) : '없음',
+      faultColor: (faultIds.length || level >= 2) ? '#ff8a8a' : '#7ddc9a',
+      fetchedAt: (stData && stData.fetchedAt) || '',
+      cached: !!(stData && stData.cached)
+    };
+  }
+  function svSmaChannels(list) {
+    var out = [];
+    if (!Array.isArray(list)) { return out; }
+    list.forEach(function (item) {
+      if (!item || typeof item !== 'object') { return; }
+      var meta = String(item.meta === undefined || item.meta === null ? '' : item.meta).trim();
+      if (!meta) { return; }
+      out.push({ meta: meta, value: item.value, unit: item.unit });
+    });
+    return out;
+  }
+  function svSmaPick(channels, metas) {
+    var map = {};
+    channels.forEach(function (c) { map[c.meta] = c; });
+    for (var i = 0; i < metas.length; i++) {
+      if (map[metas[i]]) { return map[metas[i]]; }
+    }
+    return null;
+  }
+  function svSmaToKw(c) {
+    if (!c) { return null; }
+    var v = svNum(String(c.value === undefined || c.value === null ? '' : c.value).trim().replace(',', '.'));
+    if (v === null) { return null; }
+    var unit = String(c.unit || '').trim().toLowerCase();
+    if (unit === 'kw') { return v; }
+    if (unit === 'mw') { return v * 1000; }
+    if (unit === 'gw') { return v * 1000000; }
+    return v / 1000;
+  }
+  function svSmaToKwh(c) {
+    if (!c) { return null; }
+    var v = svNum(String(c.value === undefined || c.value === null ? '' : c.value).trim().replace(',', '.'));
+    if (v === null) { return null; }
+    var unit = String(c.unit || '').trim().toLowerCase();
+    if (unit === 'mwh') { return v * 1000; }
+    if (unit === 'gwh') { return v * 1000000; }
+    if (unit === 'wh') { return v / 1000; }
+    return v;
+  }
+  function svParseSma(res) {
+    var overviewResult = (res && res.result) || {};
+    var channels = svSmaChannels(overviewResult.overview);
+    var power = svSmaToKw(svSmaPick(channels, ['GriPwr', 'Pac']));
+    var today = svSmaToKwh(svSmaPick(channels, ['GriEgyTdy', 'E-Tdy']));
+    var total = svSmaToKwh(svSmaPick(channels, ['GriEgyTot', 'E-Total']));
+    var op = String((svSmaPick(channels, ['OpStt']) || {}).value || '').trim();
+    var msg = String((svSmaPick(channels, ['Msg']) || {}).value || '').trim();
+    var msgBad = !!msg && ['ok', 'none', 'null'].indexOf(msg.toLowerCase()) < 0;
+    var stLower = op.toLowerCase();
+    var stBad = msgBad || stLower.indexOf('error') >= 0 || stLower.indexOf('fault') >= 0 || stLower.indexOf('stör') >= 0 || stLower.indexOf('stoer') >= 0;
+    var statusText = stBad ? '이상' : ((power || 0) > 0.05 ? '발전 중' : '대기');
+    return {
+      power: power === null ? '—' : power.toFixed(2) + ' kW',
+      powerSub: op ? ('OpStt ' + op) : '',
+      today: today === null ? '—' : today.toFixed(1) + ' kWh',
+      total: total === null ? '—' : total.toFixed(1) + ' kWh',
+      status: statusText,
+      statusSub: msgBad ? ('메시지: ' + msg) : '',
+      statusColor: stBad ? '#ffc45a' : ((power || 0) > 0.05 ? '#7ddc9a' : ''),
+      fault: msgBad ? ('메시지: ' + msg) : '없음',
+      faultColor: msgBad ? '#ffc45a' : '#7ddc9a',
+      fetchedAt: (res && res.fetchedAt) || '',
+      cached: !!(res && res.cached)
+    };
+  }
+  function svParseChint(res) {
+    var s = (res && res.status) || {};
+    var mode = Number(s.mode || 0);
+    var isFault = (mode & 0x8000) !== 0;
+    var isCheck = (mode & 0x4000) !== 0;
+    var labels = Array.isArray(s.modeLabels) ? s.modeLabels : [];
+    return {
+      power: svFixed(s.pacKw, 2) + ' kW',
+      powerSub: 'DC ' + svFixed(s.pdcKw, 2) + ' kW',
+      today: svKwh(s.dailyKwh, 1),
+      total: svKwh(s.totalKwh, 1),
+      status: isFault ? '고장' : (s.modeLabel || (isCheck ? '확인 필요' : '—')),
+      statusSub: s.modeHex || '',
+      statusColor: isFault ? '#ff8a8a' : (isCheck ? '#ffc45a' : '#7ddc9a'),
+      fault: isFault ? ('있음 · ' + (labels.length ? labels.join(', ') : '고장 플래그')) : '없음',
+      faultColor: isFault ? '#ff8a8a' : '#7ddc9a',
+      fetchedAt: (res && res.fetchedAt) || '',
+      cached: !!(res && res.cached)
+    };
+  }
+  function svParseRems(res) {
+    var s = (res && res.status) || {};
+    var isFault = !!s.isFault;
+    var operating = s.isOperating !== false;
+    var labels = Array.isArray(s.faultEventLabels) ? s.faultEventLabels : (Array.isArray(s.faultLabels) ? s.faultLabels : []);
+    return {
+      power: svFixed(s.outputPowerKw, 2) + ' kW',
+      powerSub: 'PV ' + svFixed(s.pvPowerKw, 2) + ' kW',
+      today: '—',
+      todaySub: 'REMS는 누적만 제공',
+      total: svKwh(s.totalKwh, 1),
+      status: s.statusText || (isFault ? '고장' : (operating ? '운전 중' : '미작동')),
+      statusSub: s.statusSub || '',
+      statusColor: isFault ? '#ff8a8a' : (operating ? '#7ddc9a' : '#ffc45a'),
+      fault: isFault ? ('있음 · ' + (labels.length ? labels.join(', ') : (s.faultHex || '고장'))) : '없음',
+      faultColor: isFault ? '#ff8a8a' : '#7ddc9a',
+      fetchedAt: (res && res.fetchedAt) || '',
+      cached: !!(res && res.cached)
+    };
+  }
+  async function queryAdminSite(site, force) {
+    var username = svSitesState.user ? svSitesState.user.username : '';
+    var forceFlag = force ? true : undefined;
+    if (site.type === 'sma_webbox') {
+      var smaRes = await adminSolarviewPost('/admin/solarview/query', {
+        username: username, siteId: site.id, proc: 'GetPlantOverview', force: forceFlag
+      });
+      return svParseSma(smaRes);
+    }
+    if (site.type === 'hyundaiChint') {
+      var chintRes = await adminSolarviewPost('/admin/solarview/query', {
+        username: username, siteId: site.id, force: forceFlag
+      });
+      return svParseChint(chintRes);
+    }
+    if (site.type === 'rems') {
+      var remsRes = await adminSolarviewPost('/admin/solarview/query', {
+        username: username, siteId: site.id, force: forceFlag
+      });
+      return svParseRems(remsRes);
+    }
+    var stRes = await adminSolarviewPost('/admin/solarview/query', {
+      username: username, siteId: site.id, command: 1, force: forceFlag
+    });
+    var ydRes = await adminSolarviewPost('/admin/solarview/query', {
+      username: username, siteId: site.id, command: 100, force: forceFlag
+    });
+    return svParseKaco(stRes, ydRes);
+  }
+  function refreshSiteCard(card, force) {
+    var button = card.button;
+    var box = card.resultBox;
+    button.disabled = true;
+    clearChildren(box);
+    var wait = document.createElement('div');
+    wait.className = 'empty';
+    wait.style.padding = '4px 0';
+    wait.textContent = '조회 중...';
+    box.appendChild(wait);
+    return queryAdminSite(card.site, force).then(function (info) {
+      showSiteResult(box, info, '');
+      button.disabled = false;
+    }, function (e) {
+      showSiteResult(box, null, (e && e.message) ? e.message : '조회하지 못했습니다.');
+      button.disabled = false;
+    });
+  }
+  function renderSolarviewSites() {
+    clearChildren(svSitesList);
+    svSitesState.cards = [];
+    if (!svSitesState.sites.length) { return; }
+    svSitesState.sites.forEach(function (site) {
+      var typeLabel = SV_SITE_TYPE_LABELS[site.type] || site.type || '-';
+      var hostPort = (site.host || '-') + ':' + (site.port != null ? site.port : '-');
+      var cardEl = document.createElement('div');
+      cardEl.className = 'site-card';
+      var head = document.createElement('div');
+      head.className = 'site-head';
+      var nameEl = document.createElement('span');
+      nameEl.className = 'site-name';
+      nameEl.textContent = site.name || site.id || '발전소';
+      head.appendChild(nameEl);
+      var typeBadge = document.createElement('span');
+      typeBadge.className = 'badge warn';
+      typeBadge.textContent = typeLabel;
+      head.appendChild(typeBadge);
+      var metaEl = document.createElement('span');
+      metaEl.className = 'site-meta';
+      metaEl.textContent = hostPort;
+      head.appendChild(metaEl);
+      cardEl.appendChild(head);
+      var infoEl = document.createElement('div');
+      infoEl.className = 'site-info';
+      infoEl.textContent = '종류: ' + typeLabel + ' · 주소: ' + hostPort
+        + ' · 국번: ' + svSiteUnitText(site)
+        + (site.model ? ' · 모델: ' + site.model : '')
+        + (site.type === 'sma_webbox' ? ' · WebBox 비밀번호: ' + (site.hasPassword ? '설정됨(숨김)' : '없음') : '');
+      cardEl.appendChild(infoEl);
+      var btnRow = document.createElement('div');
+      btnRow.className = 'btn-row';
+      var queryBtn = document.createElement('button');
+      queryBtn.className = 'primary';
+      queryBtn.textContent = '실시간 조회';
+      btnRow.appendChild(queryBtn);
+      cardEl.appendChild(btnRow);
+      var resultBox = document.createElement('div');
+      resultBox.className = 'site-result';
+      cardEl.appendChild(resultBox);
+      var card = { site: site, button: queryBtn, resultBox: resultBox };
+      queryBtn.addEventListener('click', function () { refreshSiteCard(card, true); });
+      svSitesState.cards.push(card);
+      svSitesList.appendChild(cardEl);
+    });
+  }
+  async function queryAllAdminSites(force) {
+    var seq = svSitesState.seq;
+    var cards = svSitesState.cards.slice();
+    for (var i = 0; i < cards.length; i++) {
+      if (seq !== svSitesState.seq) { return; }
+      await refreshSiteCard(cards[i], force);
+    }
+  }
+  async function openSolarviewSites(item, force) {
+    svSitesState.user = item;
+    svSitesState.seq += 1;
+    var seq = svSitesState.seq;
+    svSitesState.sites = [];
+    svSitesState.cards = [];
+    svSitesTarget.textContent = '— ' + (item.displayName || '') + ' (' + (item.username || '') + ')';
+    svSitesPanel.style.display = 'block';
+    clearChildren(svSitesList);
+    setSvSitesMessage('발전소 목록을 불러오는 중...', '');
+    try {
+      var data = await adminSolarviewPost('/admin/solarview/sites', { username: item.username });
+      if (seq !== svSitesState.seq) { return; }
+      svSitesState.sites = data.sites || [];
+      renderSolarviewSites();
+      if (!svSitesState.sites.length) {
+        setSvSitesMessage('이 회원은 등록한 발전소가 없습니다.', '');
+        return;
+      }
+      setSvSitesMessage('', '');
+      await queryAllAdminSites(!!force);
+    } catch (e) {
+      if (seq !== svSitesState.seq) { return; }
+      setSvSitesMessage(e.message === 'no-password' ? '관리자 비밀번호를 입력하세요.' : ('발전소 목록을 불러오지 못했습니다: ' + e.message), 'error');
+    }
+  }
+  svSitesReload.addEventListener('click', function () {
+    if (!svSitesState.user) { return; }
+    openSolarviewSites(svSitesState.user, true);
+  });
+  svSitesClose.addEventListener('click', function () {
+    svSitesState.seq += 1;
+    svSitesState.user = null;
+    svSitesState.sites = [];
+    svSitesState.cards = [];
+    svSitesPanel.style.display = 'none';
+    clearChildren(svSitesList);
+    setSvSitesMessage('', '');
+  });
 })();
 </script>
 </body>
@@ -5351,6 +5738,90 @@ def solarview_site_counts():
     with _SOLARVIEW_LOCK:
         store = _solarview_store_load(get_solarview_sites_file(), "sites")
         return {name: len(sites) for name, sites in store.get("sites", {}).items() if isinstance(sites, list)}
+
+
+# --- 관리자 읽기 전용 발전소 보기 -------------------------------------------
+#  관리자 페이지 「☀️ 솔라뷰 회원」의 [발전소 보기] 버튼이 쓰는 조회 전용 도우미.
+#  · 회원이 저장한 발전소(solarview_sites)만 대상으로 한다 — 관리자가 임의 호스트를 조회할 수 없다.
+#  · 응답에는 WebBox 비밀번호·회원 비밀번호 해시·세션 토큰을 넣지 않는다(비밀번호 보유 여부만 표시).
+#  · 실시간 조회는 기존 inverter_query(종류·명령 화이트리스트, SSRF 차단, 20초 캐시)를 그대로 쓴다.
+_ADMIN_SITE_PUBLIC_KEYS = ("id", "name", "type", "host", "port", "model", "unitId", "modbusTransport")
+_ADMIN_QUERY_OPTION_KEYS = ("command", "args", "group", "year", "month", "day", "proc", "params")
+
+
+def _admin_solarview_site_public(site):
+    """관리자 목록·응답용 발전소 항목 — 비밀번호 필드는 빼고 보유 여부만 담는다."""
+    if not isinstance(site, dict):
+        return None
+    out = {}
+    for key in _ADMIN_SITE_PUBLIC_KEYS:
+        if key in site:
+            out[key] = site.get(key)
+    if normalize_inverter_type(site.get("type")) == INVERTER_TYPE_SMA:
+        out["hasPassword"] = bool(str(site.get("password") or "").strip())
+    return out
+
+
+def solarview_admin_sites(username):
+    """관리자용 — 회원 1명의 저장 발전소 목록(읽기 전용). (회원 공개 정보, 발전소 목록)"""
+    key = normalize_account_username(username)
+    if not key:
+        raise SolarViewError("INVALID_REQUEST", "아이디(username)를 입력해주세요.", 400)
+    user = get_solarview_user(key)
+    if not isinstance(user, dict):
+        raise SolarViewError("USER_NOT_FOUND", status=404)
+    raw_sites = solarview_sites_list(key)
+    sites = [item for item in (_admin_solarview_site_public(site) for site in raw_sites) if item]
+    return solarview_public_info(user), sites
+
+
+def _admin_solarview_find_site(username, data):
+    """요청의 siteId(또는 site.id / site 문자열)로 회원의 저장 발전소 1개를 찾는다."""
+    site_id = str(data.get("siteId") or data.get("site_id") or "").strip()
+    raw_site = data.get("site")
+    if not site_id and isinstance(raw_site, dict):
+        site_id = str(raw_site.get("id") or raw_site.get("siteId") or "").strip()
+    if not site_id and isinstance(raw_site, str):
+        site_id = raw_site.strip()
+    if not site_id:
+        raise SolarViewError("INVALID_REQUEST", "발전소 ID(siteId)를 입력해주세요.", 400)
+    for item in solarview_sites_list(username):
+        if isinstance(item, dict) and item.get("id") == site_id:
+            return item
+    raise SolarViewError("SITE_NOT_FOUND", status=404)
+
+
+def solarview_admin_query(username, data):
+    """관리자 읽기 전용 실시간 조회 — 회원이 저장한 발전소만, 기존 inverter_query 재사용."""
+    data = data if isinstance(data, dict) else {}
+    key = normalize_account_username(username)
+    if not key:
+        raise SolarViewError("INVALID_REQUEST", "아이디(username)를 입력해주세요.", 400)
+    if not isinstance(get_solarview_user(key), dict):
+        raise SolarViewError("USER_NOT_FOUND", status=404)
+    site = _admin_solarview_find_site(key, data)
+    # 조회 대상(종류·주소·포트·비밀번호·국번)은 요청 값이 아니라 저장된 발전소 값만 쓴다.
+    payload = {"type": site.get("type"), "host": site.get("host"), "port": site.get("port")}
+    for field in ("password", "unitId", "modbusTransport"):
+        if site.get(field) not in (None, ""):
+            payload[field] = site.get(field)
+    # 조회 명령·프로시저 같은 화이트리스트 안의 조회 옵션만 요청에서 받는다.
+    for option in _ADMIN_QUERY_OPTION_KEYS:
+        if option in data:
+            payload[option] = data.get(option)
+    if "force" in data:
+        payload["force"] = data.get("force")
+    itype = normalize_inverter_type(site.get("type"))
+    if itype == INVERTER_TYPE_KACO and payload.get("command") is None:
+        payload["command"] = 1  # 기본: 상태 조회
+    if itype == INVERTER_TYPE_SMA and not str(payload.get("proc") or "").strip():
+        payload["proc"] = "GetPlantOverview"
+    result = inverter_query(payload)
+    out = dict(result)
+    out["username"] = key
+    out["siteId"] = site.get("id")
+    out["siteName"] = site.get("name")
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -8427,7 +8898,7 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
         return self._send_json(result, 200)
 
     def _handle_admin_solarview_post(self, pathname, data, admin_password):
-        """POST /admin/solarview/(list|update) — 관리자 비밀번호 필수."""
+        """POST /admin/solarview/(list|update|sites|query) — 관리자 비밀번호 필수."""
         data = dict(data)
         provided = (self.headers.get("X-Admin-Password") or "").strip()
         if not provided:
@@ -8472,8 +8943,45 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
                     get_supabase_service_key(),
                 )
                 return self._send_json(info, 200)
+            if pathname == ADMIN_SOLARVIEW_SITES_PATH:
+                # 회원의 저장 발전소 목록(읽기 전용) — 수정·삭제 없음
+                info, sites = solarview_admin_sites(data.get("username"))
+                out = dict(info)
+                out["ok"] = True
+                out["count"] = len(sites)
+                out["sites"] = sites
+                return self._send_json(out, 200)
+            if pathname == ADMIN_SOLARVIEW_QUERY_PATH:
+                # 저장된 발전소 1개의 실시간 조회 — 기존 inverter_query 그대로 재사용
+                username = normalize_account_username(data.get("username"))
+                result = solarview_admin_query(username, data)
+                safe_log(
+                    "POST /admin/solarview/query username=%s siteId=%s"
+                    % (result.get("username"), result.get("siteId")),
+                    get_token_secret(),
+                    admin_password,
+                    get_key(),
+                    get_kepco_key(),
+                    get_supabase_service_key(),
+                )
+                return self._send_json(result, 200)
         except SolarViewError as exc:
             return self._send_json({"ok": False, "error": exc.code, "message": exc.message}, exc.status)
+        except InverterRelayError as exc:
+            return self._send_json({"ok": False, "error": exc.code, "message": exc.message}, exc.status)
+        except Exception as exc:  # noqa: BLE001 - 마지막 안전망
+            safe_log(
+                "admin solarview query error: %s" % _error_text(exc),
+                get_token_secret(),
+                admin_password,
+                get_key(),
+                get_kepco_key(),
+                get_supabase_service_key(),
+            )
+            return self._send_json(
+                {"ok": False, "error": "INVERTER_RELAY_ERROR", "message": "인버터 중계 처리 중 오류가 발생했습니다."},
+                500,
+            )
         return self._send_json({"ok": False, "error": "not_found"}, 404)
 
     def _read_request_body(self, max_bytes=MAX_ADMIN_BODY_BYTES):
