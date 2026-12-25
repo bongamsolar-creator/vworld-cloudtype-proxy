@@ -95,6 +95,7 @@ VWorld 프록시 서버 (클라우드타입 Cloudtype 배포용)
   POST /admin/solarview/subscription                        솔라뷰 회원 이용 만료일 1년 연장·지정·해제(관리자 비밀번호 필요 · 연납 요금 계산)
       · 만료일이 지난 회원의 솔라뷰 로그인·이용(me·sites·query)은 403 SUBSCRIPTION_EXPIRED 로 차단된다.
       · 만료일 미설정 회원은 기존처럼 무제한(기존 회원 호환)이다.
+  POST /admin/solarview/delete                              솔라뷰 회원 영구 삭제(관리자 비밀번호 필요 · 발전소·세션·만료일·동의 함께 삭제 · 복구 불가)
   GET /req/address                                          주소→좌표 (지오코딩)
   GET /req/data                                             2D 데이터 GetFeature (지적도·용도지역)
   GET /ned/data/ladfrlList                                  토지임야목록 (토지대장 면적)
@@ -215,6 +216,8 @@ ADMIN_SOLARVIEW_SITES_DELETE_PATH = "/admin/solarview/sites/delete"
 ADMIN_SOLARVIEW_QUERY_PATH = "/admin/solarview/query"
 # 솔라뷰 회원 이용 만료일(연납 구독) 1년 연장·지정·해제 — 관리자 비밀번호 필수
 ADMIN_SOLARVIEW_SUBSCRIPTION_PATH = "/admin/solarview/subscription"
+# 솔라뷰 회원 영구 삭제(등록 발전소·세션·만료일·동의 함께 삭제) — 관리자 비밀번호 필수
+ADMIN_SOLARVIEW_DELETE_PATH = "/admin/solarview/delete"
 ADMIN_SOLARVIEW_PATHS = frozenset({
     ADMIN_SOLARVIEW_LIST_PATH,
     ADMIN_SOLARVIEW_UPDATE_PATH,
@@ -223,6 +226,7 @@ ADMIN_SOLARVIEW_PATHS = frozenset({
     ADMIN_SOLARVIEW_SITES_DELETE_PATH,
     ADMIN_SOLARVIEW_QUERY_PATH,
     ADMIN_SOLARVIEW_SUBSCRIPTION_PATH,
+    ADMIN_SOLARVIEW_DELETE_PATH,
 })
 ADMIN_POST_PATHS = (
     frozenset({ADMIN_ISSUE_PATH, ADMIN_STATS_PATH}) | ADMIN_ACCOUNTS_PATHS | ADMIN_SOLARVIEW_PATHS
@@ -2243,6 +2247,8 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
  #svUserTable th:nth-child(6) { white-space:normal; word-break:keep-all; line-height:1.25; }
  .sv-actions { display:grid; grid-template-columns:repeat(2, max-content); gap:4px; justify-content:start; }
  .sv-actions button { white-space:nowrap; padding:4px 8px; font-size:11.5px; line-height:1.25; border-radius:7px; }
+ .sv-actions button.sv-delete-btn { grid-column:span 2; background:#7c1d1d; border-color:#c94a4a; color:#ffe1e1; font-weight:800; }
+ .sv-actions button.sv-delete-btn:hover { background:#9b2626; }
  table { width:100%; border-collapse:collapse; font-size:12.5px; }
  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid rgba(255,255,255,0.07); white-space:nowrap; }
  th { color:#8fa7bf; font-weight:600; font-size:12px; }
@@ -2946,6 +2952,11 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
       sitesBtn.textContent = '발전소 보기';
       sitesBtn.addEventListener('click', function () { openSolarviewSites(item, false); });
       actions.appendChild(sitesBtn);
+      var deleteBtn = document.createElement('button');
+      deleteBtn.textContent = '회원 삭제';
+      deleteBtn.className = 'sv-delete-btn';
+      deleteBtn.addEventListener('click', function () { deleteSolarviewUser(item); });
+      actions.appendChild(deleteBtn);
       actionCell.appendChild(actions);
       svUserBody.appendChild(row);
     });
@@ -3018,6 +3029,21 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
       await loadSolarviewUsers();
     } catch (e) {
       setSvMessage('만료일을 설정하지 못했습니다: ' + e.message, 'error');
+    }
+  }
+  async function deleteSolarviewUser(item) {
+    var username = item.username || '';
+    var displayName = item.displayName || '';
+    if (!window.confirm("'" + username + "' (" + displayName + ") 회원을 삭제하시겠습니까?\\n\\n등록된 발전소, 세션, 만료일 기록도 함께 삭제됩니다.")) { return; }
+    if (!window.confirm("[최종 확인] 영구 삭제되며 복구할 수 없습니다.\\n정말 '" + username + "' 회원을 영구 삭제할까요?")) { return; }
+    setSvMessage('회원을 삭제하는 중...', '');
+    try {
+      await adminSolarviewPost('/admin/solarview/delete', { username: username });
+      if (svSitesState.user && svSitesState.user.username === username) { closeSolarviewSitesPanel(); }
+      await loadSolarviewUsers();
+      setSvMessage('회원을 영구 삭제했습니다: ' + username, 'ok');
+    } catch (e) {
+      setSvMessage(e.message === 'no-password' ? '관리자 비밀번호를 입력하세요.' : ('회원을 삭제하지 못했습니다: ' + e.message), 'error');
     }
   }
   svReload.addEventListener('click', loadSolarviewUsers);
@@ -3507,7 +3533,7 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
     if (!svSitesState.user) { return; }
     openSolarviewSites(svSitesState.user, true);
   });
-  svSitesClose.addEventListener('click', function () {
+  function closeSolarviewSitesPanel() {
     svSitesState.seq += 1;
     svSitesState.user = null;
     svSitesState.sites = [];
@@ -3516,7 +3542,8 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
     svSitesPanel.style.display = 'none';
     clearChildren(svSitesList);
     setSvSitesMessage('', '');
-  });
+  }
+  svSitesClose.addEventListener('click', closeSolarviewSitesPanel);
 })();
 </script>
 </body>
@@ -5555,6 +5582,24 @@ def _solarview_consent_save(username, terms_agreed_at, marketing_agreed, now_tex
         _solarview_store_save(path, store)
 
 
+def _solarview_consent_delete(username, now_text=None):
+    """회원 동의 기록 1건 삭제(회원 영구 삭제 시 함께 정리) — 없으면 아무 일도 하지 않는다."""
+    key = normalize_account_username(username)
+    if not key:
+        return
+    with _SOLARVIEW_LOCK:
+        path = get_solarview_consents_file()
+        if not os.path.exists(path):
+            return
+        store = _solarview_store_load(path, "consents")
+        consents = store.get("consents", {})
+        if isinstance(consents, dict) and key in consents:
+            del consents[key]
+            store["version"] = 1
+            store["updatedAt"] = now_text or _account_now_text()
+            _solarview_store_save(path, store)
+
+
 def _solarview_store_load(path, root_key):
     try:
         with open(path, "r", encoding="utf-8") as handle:
@@ -6212,6 +6257,70 @@ def solarview_set_active(username, active):
         return dict(user)
 
 
+def solarview_admin_user_list():
+    """관리자 화면용 회원 목록 — /admin/solarview/list 의 users 배열과 같은 형식.
+
+    비밀번호 해시·세션 토큰은 넣지 않고, 발전소 수·연납 요금·만료일 상태만 덧붙인다.
+    """
+    users = list_solarview_users()
+    counts = solarview_site_counts()
+    out = []
+    for item in users:
+        info = solarview_public_info(item)
+        site_count = int(counts.get(info["username"], 0))
+        info["siteCount"] = site_count
+        # 연납 요금 — 계정 1개 연 50,000원 고정(VAT 별도), 0개소면 0원
+        annual_fee = solarview_annual_fee_ex_vat(site_count)
+        info["annualFeeExVat"] = annual_fee
+        info["annualFeeIncVat"] = solarview_annual_fee_inc_vat(annual_fee)
+        out.append(info)
+    return out
+
+
+def solarview_delete_user(username):
+    """관리자용 — 솔라뷰 회원 1명과 연관 데이터(발전소·세션·만료일·동의)를 영구 삭제한다.
+
+    · 세션(sv_ 토큰)은 서버에 저장하지 않는 서명 토큰이라, 회원 레코드가 없어지면
+      verify_solarview_session 이 즉시 401 SESSION_INVALID 로 차단한다(로그인 세션 무효화).
+    · Supabase 를 쓰는 경우 solarview_users · solarview_sites 행을 지우고, 로컬 JSON
+      (solarview_users.json · solarview_sites.json · solarview_subscriptions.json ·
+      solarview_consents.json)에 남은 같은 회원 항목도 함께 지운다.
+    · 다른 회원과 시공사 계정(accounts)에는 손대지 않는다.
+    """
+    key = normalize_account_username(username)
+    if not key:
+        raise SolarViewError("INVALID_REQUEST", "아이디(username)를 입력해주세요.", 400)
+    user = get_solarview_user(key)
+    if not isinstance(user, dict):
+        raise SolarViewError("USER_NOT_FOUND", status=404)
+    now_text = _account_now_text()
+    if supabase_configured():
+        try:
+            with _SOLARVIEW_LOCK:
+                # 발전소 행을 먼저 지우고 회원 행을 지운다 — 중간에 실패해도 회원이 남아 재시도할 수 있다.
+                supabase_rest_request("DELETE", "solarview_sites", query="username=%s" % _supabase_eq(key))
+                supabase_rest_request("DELETE", "solarview_users", query="username=%s" % _supabase_eq(key))
+        except SupabaseError as exc:
+            if not _solarview_missing_table(exc):
+                _supabase_log_failure("solarview_users.delete", exc)
+                raise SolarViewError("STORAGE_ERROR", status=503) from None
+            _solarview_log_fallback("solarview_users.delete", exc)
+    with _SOLARVIEW_LOCK:
+        path = get_solarview_users_file()
+        if os.path.exists(path):
+            store = _solarview_store_load(path, "users")
+            users = store.get("users", {})
+            if isinstance(users, dict) and key in users:
+                del users[key]
+                store["version"] = 1
+                store["updatedAt"] = now_text
+                _solarview_store_save(path, store)
+    _solarview_sites_file_delete(key)
+    _solarview_subscription_delete(key, now_text)
+    _solarview_consent_delete(key, now_text)
+    return key
+
+
 def _solarview_sites_file_load(key):
     with _SOLARVIEW_LOCK:
         store = _solarview_store_load(get_solarview_sites_file(), "sites")
@@ -6227,6 +6336,21 @@ def _solarview_sites_file_save(key, sites):
         store["version"] = 1
         store["updatedAt"] = now_kst().strftime("%Y-%m-%d %H:%M:%S")
         _solarview_store_save(path, store)
+
+
+def _solarview_sites_file_delete(key):
+    """회원 발전소 목록 1건 삭제(회원 영구 삭제 시 함께 정리) — 없으면 아무 일도 하지 않는다."""
+    with _SOLARVIEW_LOCK:
+        path = get_solarview_sites_file()
+        if not os.path.exists(path):
+            return
+        store = _solarview_store_load(path, "sites")
+        sites = store.get("sites", {})
+        if isinstance(sites, dict) and key in sites:
+            del sites[key]
+            store["version"] = 1
+            store["updatedAt"] = now_kst().strftime("%Y-%m-%d %H:%M:%S")
+            _solarview_store_save(path, store)
 
 
 def solarview_sites_list(username):
@@ -11564,7 +11688,7 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
         return self._send_json(result, 200)
 
     def _handle_admin_solarview_post(self, pathname, data, admin_password):
-        """POST /admin/solarview/(list|update|sites|sites/save|sites/delete|query|subscription) — 관리자 비밀번호 필수."""
+        """POST /admin/solarview/(list|update|sites|sites/save|sites/delete|query|subscription|delete) — 관리자 비밀번호 필수."""
         data = dict(data)
         provided = (self.headers.get("X-Admin-Password") or "").strip()
         if not provided:
@@ -11586,19 +11710,21 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
             )
         try:
             if pathname == ADMIN_SOLARVIEW_LIST_PATH:
-                users = list_solarview_users()
-                counts = solarview_site_counts()
-                out = []
-                for item in users:
-                    info = solarview_public_info(item)
-                    site_count = int(counts.get(info["username"], 0))
-                    info["siteCount"] = site_count
-                    # 연납 요금 — 계정 1개 연 50,000원 고정(VAT 별도), 0개소면 0원
-                    annual_fee = solarview_annual_fee_ex_vat(site_count)
-                    info["annualFeeExVat"] = annual_fee
-                    info["annualFeeIncVat"] = solarview_annual_fee_inc_vat(annual_fee)
-                    out.append(info)
+                out = solarview_admin_user_list()
                 return self._send_json({"ok": True, "count": len(out), "users": out}, 200)
+            if pathname == ADMIN_SOLARVIEW_DELETE_PATH:
+                # 회원 영구 삭제 — 등록 발전소·세션·만료일·동의까지 함께 삭제한다(복구 불가).
+                deleted = solarview_delete_user(data.get("username"))
+                out = solarview_admin_user_list()
+                safe_log(
+                    "POST /admin/solarview/delete username=%s" % deleted,
+                    get_token_secret(),
+                    admin_password,
+                    get_key(),
+                    get_kepco_key(),
+                    get_supabase_service_key(),
+                )
+                return self._send_json({"ok": True, "deleted": deleted, "users": out}, 200)
             if pathname == ADMIN_SOLARVIEW_UPDATE_PATH:
                 active = solarview_parse_active(data.get("active"))
                 user = solarview_set_active(data.get("username"), active)
