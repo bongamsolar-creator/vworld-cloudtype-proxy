@@ -328,6 +328,10 @@ SOLARVIEW_SESSION_PREFIX = "sv_"
 SOLARVIEW_SESSION_SIG_LENGTH = 32
 SOLARVIEW_SESSION_DAYS = 30
 SOLARVIEW_SESSION_RE = re.compile(r"^sv_[A-Za-z0-9_-]+\.[0-9A-Fa-f]{32}$")
+# 솔라뷰 기본 등록 한도 — 같은 사업주 발전소 5개소까지 기본 제공(6개 이상 다개소·대행 관리는 별도 문의).
+# 설계 앱 이용 토큰 API 의 INVERTER_MAX_SITES(50)와 별도 상수라 그쪽 동작은 바뀌지 않는다.
+SOLARVIEW_MAX_SITES = 5
+SOLARVIEW_TOO_MANY_SITES_MESSAGE = "기본 한도(5개)를 초과했습니다. 6개 이상 다개소·대행 관리는 아인에너지로 문의해 주세요."
 SOLARVIEW_ERROR_MESSAGES = {
     "INVALID_USERNAME": "아이디는 영문 소문자·숫자·_·-·. 로 된 3~32자여야 합니다.",
     "INVALID_PASSWORD": "비밀번호는 %d자 이상 %d자 이하여야 합니다." % (
@@ -347,7 +351,7 @@ SOLARVIEW_ERROR_MESSAGES = {
     "INVALID_REQUEST": "요청 형식이 올바르지 않습니다.",
     "INVALID_SITE": "발전소 항목이 올바르지 않습니다.",
     "SITE_NOT_FOUND": "해당 발전소를 찾을 수 없습니다.",
-    "TOO_MANY_SITES": "등록할 수 있는 발전소 수를 넘었습니다.",
+    "TOO_MANY_SITES": SOLARVIEW_TOO_MANY_SITES_MESSAGE,
     "SUBSCRIPTION_EXPIRED": "이용 기간이 만료되었습니다. 아인에너지로 연장 문의해주세요.",
     "INVALID_DATE": "만료일은 YYYY-MM-DD 형식의 올바른 날짜여야 합니다.",
     "STORAGE_ERROR": "저장소에 연결하지 못했습니다. 잠시 후 다시 시도해주세요.",
@@ -2398,7 +2402,7 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
   <div id="svMessage" class="message"></div>
   <div class="panel">
     <h3>솔라뷰 회원 목록 <span class="hint">(비밀번호·세션은 표시하지 않음)</span></h3>
-    <div class="note" style="margin-top:6px;">연납 기준: 계정 1개 연 50,000원 (VAT 별도 · VAT 포함 55,000원, 동일 사업주 발전소 수량 제한 없음 / 타인 발전소 대행 관리는 별도 문의)</div>
+    <div class="note" style="margin-top:6px;">연납 기준: 계정 1개 연 50,000원 (VAT 별도 · VAT 포함 55,000원, 기본 5개소까지 / 6개소 이상·대행 관리는 별도 문의)</div>
     <div class="table-wrap">
       <table id="svUserTable">
         <thead><tr><th>이름</th><th>아이디</th><th>연락처</th><th>발전소</th><th>만료일</th><th>연 요금(VAT별도)</th><th>활성</th><th>가입일</th><th>마지막 로그인</th><th>관리</th></tr></thead>
@@ -5630,7 +5634,7 @@ def _solarview_store_save(path, store):
 #    매핑을 추가하면 된다.
 #  · 만료일이 없는 회원(미설정)은 무제한(기존 회원 호환)으로 동작한다.
 #  · 만료일이 있는 회원은 그 날짜의 23:59:59(KST)까지 유효하고, 그 다음 날부터 만료된다.
-#  · 연납 요금: 계정 1개 연 50,000원 고정(VAT 별도, VAT 포함 55,000원) — 동일 사업주 발전소는 수량 제한 없음.
+#  · 연납 요금: 계정 1개 연 50,000원 고정(VAT 별도, VAT 포함 55,000원) — 동일 사업주 발전소는 기본 5개소까지 등록 가능(6개소 이상·대행 관리는 별도 문의).
 #    발전소 0개소면 0원. 타인(안전관리자·시공사 등) 소유 발전소 대행 관리는 별도 협의.
 SOLARVIEW_SUBSCRIPTION_ANNUAL_FEE = 50000
 SOLARVIEW_VAT_RATE = 0.1
@@ -6368,11 +6372,11 @@ def solarview_sites_list(username):
     return _inverter_sites_public_list(_solarview_sites_file_load(key))
 
 
-def solarview_sites_save(username, raw_sites):
+def solarview_sites_save(username, raw_sites, enforce_limit=True):
     if not isinstance(raw_sites, list):
         raise SolarViewError("INVALID_REQUEST", "sites는 배열이어야 합니다.", 400)
-    if len(raw_sites) > INVERTER_MAX_SITES:
-        raise SolarViewError("TOO_MANY_SITES", "발전소는 최대 %d개까지 등록할 수 있습니다." % INVERTER_MAX_SITES, 400)
+    if enforce_limit and len(raw_sites) > SOLARVIEW_MAX_SITES:
+        raise SolarViewError("TOO_MANY_SITES", SOLARVIEW_TOO_MANY_SITES_MESSAGE, 400)
     cleaned = []
     seen_ids = set()
     for raw in raw_sites:
@@ -6417,7 +6421,11 @@ def solarview_site_upsert(username, raw_site):
             out.append(item)
     if not updated:
         out.append(site)
-    return solarview_sites_save(key, out)
+    # 기본 한도(SOLARVIEW_MAX_SITES)는 새 발전소를 더할 때만 본다 —
+    # 한도 변경 전에 이미 5개를 넘겨 저장한 계정도 기존 발전소 수정은 계속 할 수 있게 한다.
+    if not updated and len(out) > SOLARVIEW_MAX_SITES:
+        raise SolarViewError("TOO_MANY_SITES", SOLARVIEW_TOO_MANY_SITES_MESSAGE, 400)
+    return solarview_sites_save(key, out, enforce_limit=False)
 
 
 def solarview_site_delete(username, site_id):
@@ -6429,7 +6437,8 @@ def solarview_site_delete(username, site_id):
     remaining = [item for item in current if item.get("id") != target]
     if len(remaining) == len(current):
         raise SolarViewError("SITE_NOT_FOUND", "해당 발전소를 찾을 수 없습니다.", 404)
-    return solarview_sites_save(key, remaining)
+    # 삭제는 한도 검사 없이 저장한다(기존에 5개를 넘겨 둔 계정도 삭제는 막히지 않는다).
+    return solarview_sites_save(key, remaining, enforce_limit=False)
 
 
 def solarview_site_counts():
@@ -8127,6 +8136,9 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
   var TREND_MIN_YEAR = 2015;
   var SVG_NS = 'http' + ':' + '//www.w3.org/2000/svg';
   var TREND_PERIOD_LABELS = { hour: '시간별', day: '일별', month: '월별', year: '연별' };
+  /* 솔라뷰 발전소 기본 등록 한도(서버 SOLARVIEW_MAX_SITES 와 같은 값·문구) */
+  var SOLARVIEW_MAX_SITES = 5;
+  var SOLARVIEW_MAX_SITES_MESSAGE = '기본 한도(5개)를 초과했습니다. 6개 이상 다개소·대행 관리는 아인에너지로 문의해 주세요.';
   var TERMS_DOCS = {
     service: {
       title: '이용약관 및 서비스 면책 동의',
@@ -8138,7 +8150,7 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
         '[현장 통신장비 면책·유상 처리] 현장 인터넷 회선·공유기·중계기 장애 또는 정전으로 인한 데이터 미수신·지연은 서비스 면책 대상이며, 현장 장비 점검·수리·교체는 별도 유상 서비스로 처리됩니다. (아인에너지가 직접 납품한 정식수입 중계기의 보증은 개별 판매 조건을 따릅니다.)',
         '[초기 방문 세팅·연동 출장] 직접 연결이 어려운 경우 초기 방문 세팅·연동 출장은 10만 원(부가세 별도, 인근 기준)이며, 원거리 출장 및 중계기·공유기 등 장비 납품·교체는 별도 협의합니다.',
         '회원은 등록한 발전소의 접속 정보를 적법하게 관리할 책임이 있으며, 서비스는 사전 고지 없이 변경·중단될 수 있습니다.',
-        '[이용요금·사업주 기준] 연납 이용요금은 계정 1개당 연 50,000원(부가세 별도)으로 동일 사업주 소유 발전소는 수량 제한 없이 등록할 수 있습니다. 안전관리자·시공사 등 타인 소유 발전소를 대행 관리하는 경우 별도 협의가 필요합니다.',
+        '[이용요금·사업주 기준] 연납 이용요금은 계정 1개당 연 50,000원(부가세 별도)으로 동일 사업주 소유 발전소는 기본 5개소까지 등록할 수 있습니다. 6개소 이상 다개소 및 안전관리자·시공사 등 타인 소유 발전소 대행 관리는 아인에너지로 별도 문의해 주세요.',
         '[환불 안내] 서비스 이용 개시 전에는 결제금액 전액을 환불합니다. 이용 개시 후 해당 이용 월의 요금은 원칙적으로 환불되지 않으며(일할 계산 없음), 연간 이용권 중도 해지 시 이용 개월 수에 해당하는 월 정가(월 5,000원, 부가세 별도 기준)를 차감한 잔액을 환불합니다.'
       ]
     },
@@ -8783,8 +8795,17 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
     state.editingSiteId = '';
   }
 
-  $('addSiteButton').addEventListener('click', function () { openSiteModal(null); });
-  $('emptyAddSiteButton').addEventListener('click', function () { openSiteModal(null); });
+  /* 기본 한도(5개)에 도달했으면 모달을 열지 않고 안내한다. */
+  function canAddSite() {
+    if (state.sites.length >= SOLARVIEW_MAX_SITES) {
+      window.alert(SOLARVIEW_MAX_SITES_MESSAGE);
+      return false;
+    }
+    return true;
+  }
+
+  $('addSiteButton').addEventListener('click', function () { if (canAddSite()) { openSiteModal(null); } });
+  $('emptyAddSiteButton').addEventListener('click', function () { if (canAddSite()) { openSiteModal(null); } });
   $('backToListButton').addEventListener('click', backToOverview);
   $('sidebarOverviewButton').addEventListener('click', backToOverview);
   $('dashSiteEditButton').addEventListener('click', function () {
@@ -8810,6 +8831,10 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
     var portText = ($('sitePort').value || '').trim();
     if (!name) { setMessage($('siteFormMessage'), '발전소 이름을 입력하세요.', 'error'); return; }
     if (!host) { setMessage($('siteFormMessage'), '호스트(DDNS 또는 공인 IP)를 입력하세요.', 'error'); return; }
+    if (!state.editingSiteId && state.sites.length >= SOLARVIEW_MAX_SITES) {
+      setMessage($('siteFormMessage'), SOLARVIEW_MAX_SITES_MESSAGE, 'error');
+      return;
+    }
     var site = { name: name, type: type, host: host };
     if (state.editingSiteId) { site.id = state.editingSiteId; }
     if (portText) {
