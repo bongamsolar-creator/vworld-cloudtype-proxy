@@ -80,7 +80,7 @@ VWorld 프록시 서버 (클라우드타입 Cloudtype 배포용)
   GET /monitor/icon-192.png                                 솔라뷰 PWA 아이콘 192×192 PNG(내장)
   GET /monitor/icon-512.png                                 솔라뷰 PWA 아이콘 512×512 PNG(any·maskable 내장)
   GET /monitor/apple-touch-icon.png                         솔라뷰 아이폰 홈 화면 아이콘 180×180 PNG(내장)
-  POST /api/solarview/auth/signup                           솔라뷰 회원가입(가입 즉시 활성 · 설계 앱 토큰 불필요)
+  POST /api/solarview/auth/signup                           솔라뷰 회원가입(승인 대기(비활성) 등록 · 설계 앱 토큰 불필요)
   POST /api/solarview/auth/login                            솔라뷰 로그인(sv_ 세션 토큰 30일)
   POST /api/solarview/auth/logout                           솔라뷰 로그아웃(클라이언트 세션 폐기 안내)
   GET  /api/solarview/auth/me                               솔라뷰 로그인 회원 정보
@@ -89,6 +89,8 @@ VWorld 프록시 서버 (클라우드타입 Cloudtype 배포용)
   POST /admin/solarview/list                                솔라뷰 회원 목록(관리자 비밀번호 필요)
   POST /admin/solarview/update                              솔라뷰 회원 활성/비활성 토글(관리자 비밀번호 필요)
   POST /admin/solarview/sites                               솔라뷰 회원 등록 발전소 목록(관리자 비밀번호 필요 · 읽기 전용)
+  POST /admin/solarview/sites/save                          솔라뷰 회원 발전소 1개 추가·수정(관리자 비밀번호 필요 · 관리자 A/S용 · SMA 빈 비밀번호는 기존 유지)
+  POST /admin/solarview/sites/delete                        솔라뷰 회원 발전소 1개 삭제(관리자 비밀번호 필요 · siteId)
   POST /admin/solarview/query                               솔라뷰 회원 등록 발전소 실시간 조회(관리자 비밀번호 필요 · 읽기 전용 · 기존 inverter_query 재사용)
   POST /admin/solarview/subscription                        솔라뷰 회원 이용 만료일 1년 연장·지정·해제(관리자 비밀번호 필요 · 연납 요금 계산)
       · 만료일이 지난 회원의 솔라뷰 로그인·이용(me·sites·query)은 403 SUBSCRIPTION_EXPIRED 로 차단된다.
@@ -206,8 +208,10 @@ ADMIN_ACCOUNTS_PATHS = frozenset({
 # 솔라뷰(SolarView) 회원 관리(관리자 페이지 섹션 전용)
 ADMIN_SOLARVIEW_LIST_PATH = "/admin/solarview/list"
 ADMIN_SOLARVIEW_UPDATE_PATH = "/admin/solarview/update"
-# 관리자 읽기 전용 발전소 열람(등록 목록·실시간 조회) — 수정·삭제 경로는 두지 않는다.
+# 발전소 열람(등록 목록·실시간 조회)과 관리자 A/S용 추가·수정·삭제 — 관리자 비밀번호 필수.
 ADMIN_SOLARVIEW_SITES_PATH = "/admin/solarview/sites"
+ADMIN_SOLARVIEW_SITES_SAVE_PATH = "/admin/solarview/sites/save"
+ADMIN_SOLARVIEW_SITES_DELETE_PATH = "/admin/solarview/sites/delete"
 ADMIN_SOLARVIEW_QUERY_PATH = "/admin/solarview/query"
 # 솔라뷰 회원 이용 만료일(연납 구독) 1년 연장·지정·해제 — 관리자 비밀번호 필수
 ADMIN_SOLARVIEW_SUBSCRIPTION_PATH = "/admin/solarview/subscription"
@@ -215,6 +219,8 @@ ADMIN_SOLARVIEW_PATHS = frozenset({
     ADMIN_SOLARVIEW_LIST_PATH,
     ADMIN_SOLARVIEW_UPDATE_PATH,
     ADMIN_SOLARVIEW_SITES_PATH,
+    ADMIN_SOLARVIEW_SITES_SAVE_PATH,
+    ADMIN_SOLARVIEW_SITES_DELETE_PATH,
     ADMIN_SOLARVIEW_QUERY_PATH,
     ADMIN_SOLARVIEW_SUBSCRIPTION_PATH,
 })
@@ -328,7 +334,7 @@ SOLARVIEW_ERROR_MESSAGES = {
     "INVALID_PHONE": "연락처는 %d자 이하로 입력해주세요." % ACCOUNT_MAX_PHONE_LENGTH,
     "USER_EXISTS": "이미 가입된 아이디입니다.",
     "INVALID_CREDENTIALS": "아이디 또는 비밀번호가 올바르지 않습니다.",
-    "USER_INACTIVE": "비활성화된 계정입니다. 관리자에게 문의해주세요.",
+    "USER_INACTIVE": "관리자 승인 대기 중이거나 비활성화된 계정입니다. 입금 확인 후 이용해 주세요.",
     "USER_NOT_FOUND": "솔라뷰 회원을 찾을 수 없습니다.",
     "TERMS_NOT_AGREED": ACCOUNT_ERROR_MESSAGES["TERMS_NOT_AGREED"],
     "SESSION_REQUIRED": "솔라뷰 로그인이 필요합니다. 다시 로그인해주세요.",
@@ -2261,6 +2267,16 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
  .site-kv .k { font-size:11.5px; color:#8fa7bf; margin-bottom:2px; }
  .site-kv .v { font-size:14px; font-weight:800; color:#fff; word-break:break-word; }
  .site-kv .sub { font-size:11.5px; color:#9fb3c8; font-weight:400; margin-top:2px; }
+ select { width:100%; height:44px; padding:0 10px; border-radius:10px; border:1px solid rgba(255,255,255,0.14); background:#0a1829; color:#fff; font-size:15px; }
+ select:focus { outline:none; border-color:#4aa3ff; box-shadow:0 0 0 3px rgba(74,163,255,0.22); }
+ .sv-site-form { background:#0f2033; border:1px solid rgba(74,163,255,0.35); border-radius:14px; padding:13px 14px; margin-top:10px; }
+ .sv-site-form.hidden, .sv-site-field.hidden { display:none; }
+ .sv-site-form .sv-form-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(170px, 1fr)); gap:10px; margin-top:8px; }
+ .sv-site-form label { margin:0 0 4px; }
+ .sv-site-form input, .sv-site-form select { height:38px; font-size:14px; }
+ .sv-site-form .sv-form-hint { font-size:11.5px; color:#7f97ae; margin-top:4px; line-height:1.5; }
+ .sv-site-form .sv-site-field { margin-top:10px; }
+ .sv-site-form .btn-row { margin-top:12px; }
 </style>
 </head>
 <body>
@@ -2372,7 +2388,7 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
     <h2>☀️ 솔라뷰 회원</h2>
     <button class="primary" id="svReload">회원 새로고침</button>
   </div>
-  <div class="note" style="margin-top:4px;">위 <b>관리자 비밀번호</b>를 입력한 상태에서 누르면 솔라뷰(<b>/monitor</b>) 전용 회원 목록을 불러옵니다. 솔라뷰 회원은 설계 앱 시공사 계정과 별도 저장소에 보관되며, 가입 즉시 바로 사용할 수 있습니다. 필요하면 <b>비활성화</b>로 로그인·이용을 막을 수 있습니다.</div>
+  <div class="note" style="margin-top:4px;">위 <b>관리자 비밀번호</b>를 입력한 상태에서 누르면 솔라뷰(<b>/monitor</b>) 전용 회원 목록을 불러옵니다. 솔라뷰 회원은 설계 앱 시공사 계정과 별도 저장소에 보관되며, <b>신규 가입 회원은 승인 대기(비활성)</b> 상태로 등록됩니다. 입금 확인 후 <b>활성화</b> 및 <b>+1년 연장</b>을 눌러 주세요.</div>
   <div id="svMessage" class="message"></div>
   <div class="panel">
     <h3>솔라뷰 회원 목록 <span class="hint">(비밀번호·세션은 표시하지 않음)</span></h3>
@@ -2390,12 +2406,74 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
     <div class="sv-sites-head">
       <h3>🔍 발전소 보기 <span class="hint" id="svSitesTarget"></span></h3>
       <div class="btn-row">
+        <button class="primary" id="svSitesAdd">+ 발전소 추가</button>
         <button class="primary" id="svSitesReload">전체 새로고침</button>
         <button id="svSitesClose">닫기</button>
       </div>
     </div>
-    <div class="note" style="margin-top:6px;">관리자 <b>읽기 전용</b> 화면입니다. 회원이 저장한 발전소 정보와 실시간 모니터링 값만 볼 수 있고, 발전소 추가·수정·삭제는 할 수 없습니다. 회원 비밀번호·세션 토큰·장비 비밀번호는 표시하지 않습니다.</div>
+    <div class="note" style="margin-top:6px;">관리자 <b>A/S 화면</b>입니다. 회원 비밀번호 없이 발전소를 추가·수정·삭제할 수 있고, 실시간 조회는 읽기 전용으로 기존 [실시간 조회] 버튼을 씁니다. 회원 비밀번호·세션 토큰·장비 비밀번호 원문은 표시하지 않습니다(WebBox 비밀번호는 설정 여부만).</div>
     <div id="svSitesMessage" class="message"></div>
+    <div class="sv-site-form hidden" id="svSiteForm">
+      <div class="sv-sites-head">
+        <h3 id="svSiteFormTitle">발전소 추가</h3>
+      </div>
+      <div class="sv-form-grid">
+        <div>
+          <label for="svSiteFormName">발전소 이름</label>
+          <input id="svSiteFormName" maxlength="60" placeholder="예: 봉암태양광" autocomplete="off">
+        </div>
+        <div>
+          <label for="svSiteFormType">인버터 종류</label>
+          <select id="svSiteFormType">
+            <option value="kaco_wms">KACO WMS</option>
+            <option value="sma_webbox">SMA WebBox</option>
+            <option value="hyundaiChint">HD현대 H125 (Chint CPS)</option>
+            <option value="rems">금비전자 / REMS</option>
+          </select>
+        </div>
+        <div>
+          <label for="svSiteFormHost">호스트 (DDNS 또는 공인 IP)</label>
+          <input id="svSiteFormHost" placeholder="예: myhome.iptime.org" autocapitalize="none" autocomplete="off">
+        </div>
+        <div>
+          <label for="svSiteFormPort">포트</label>
+          <input id="svSiteFormPort" inputmode="numeric" placeholder="자동" autocomplete="off">
+        </div>
+      </div>
+      <div class="sv-site-field hidden" id="svSiteFormSmaField">
+        <label for="svSiteFormPassword">WebBox 비밀번호</label>
+        <input id="svSiteFormPassword" type="password" autocomplete="new-password" placeholder="비밀번호">
+        <div class="sv-form-hint">수정 시 비워 두면 기존에 저장된 비밀번호를 유지합니다. 기존 비밀번호는 표시하지 않습니다.</div>
+      </div>
+      <div class="sv-site-field hidden" id="svSiteFormChintField">
+        <div class="sv-form-grid">
+          <div>
+            <label for="svSiteFormUnitId">Unit ID (1~247)</label>
+            <input id="svSiteFormUnitId" inputmode="numeric" placeholder="기본 1" autocomplete="off">
+          </div>
+          <div>
+            <label for="svSiteFormTransport">전송 방식</label>
+            <select id="svSiteFormTransport">
+              <option value="rtuOverTcp">RTU over TCP</option>
+              <option value="modbusTcp">Modbus TCP</option>
+            </select>
+          </div>
+          <div>
+            <label for="svSiteFormModel">모델 메모 (선택)</label>
+            <input id="svSiteFormModel" maxlength="60" placeholder="예: HD현대 H125 (HPC-125HL-V2-OU)" autocomplete="off">
+          </div>
+        </div>
+      </div>
+      <div class="sv-site-field hidden" id="svSiteFormRemsField">
+        <label for="svSiteFormStationId">국번 (Station ID, 1~255)</label>
+        <input id="svSiteFormStationId" inputmode="numeric" placeholder="기본 1" autocomplete="off">
+      </div>
+      <div id="svSiteFormMessage" class="message"></div>
+      <div class="btn-row">
+        <button type="button" class="primary" id="svSiteFormSave">저장</button>
+        <button type="button" id="svSiteFormCancel">취소</button>
+      </div>
+    </div>
     <div id="svSitesList"></div>
   </div>
 
@@ -2845,7 +2923,7 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
       var activeCell = addCell(row, '');
       var activeBadge = document.createElement('span');
       activeBadge.className = 'badge ' + (item.active ? 'ok' : 'bad');
-      activeBadge.textContent = item.active ? '활성' : '비활성';
+      activeBadge.textContent = item.active ? '활성' : '대기/비활성';
       activeCell.appendChild(activeBadge);
       addCell(row, item.createdAt || '-', 'mono');
       addCell(row, item.lastLoginAt || '-', 'mono');
@@ -2951,7 +3029,7 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
   var svSitesClose = document.getElementById('svSitesClose');
   var svSitesMessage = document.getElementById('svSitesMessage');
   var svSitesList = document.getElementById('svSitesList');
-  var svSitesState = { user: null, sites: [], cards: [], seq: 0 };
+  var svSitesState = { user: null, sites: [], cards: [], seq: 0, editingId: '' };
   var SV_SITE_TYPE_LABELS = {
     kaco_wms: 'KACO WMS',
     sma_webbox: 'SMA WebBox',
@@ -3229,6 +3307,14 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
       queryBtn.className = 'primary';
       queryBtn.textContent = '실시간 조회';
       btnRow.appendChild(queryBtn);
+      var editBtn = document.createElement('button');
+      editBtn.textContent = '수정';
+      editBtn.addEventListener('click', function () { svOpenSiteForm(site); });
+      btnRow.appendChild(editBtn);
+      var deleteBtn = document.createElement('button');
+      deleteBtn.textContent = '삭제';
+      deleteBtn.addEventListener('click', function () { svDeleteSite(site); });
+      btnRow.appendChild(deleteBtn);
       cardEl.appendChild(btnRow);
       var resultBox = document.createElement('div');
       resultBox.className = 'site-result';
@@ -3247,12 +3333,156 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
       await refreshSiteCard(cards[i], force);
     }
   }
+  // ----- 관리자 발전소 추가·수정·삭제 폼 (인라인 · textContent/createElement 만 사용) -----
+  var svSitesAdd = document.getElementById('svSitesAdd');
+  var svSiteForm = document.getElementById('svSiteForm');
+  var svSiteFormTitle = document.getElementById('svSiteFormTitle');
+  var svSiteFormName = document.getElementById('svSiteFormName');
+  var svSiteFormType = document.getElementById('svSiteFormType');
+  var svSiteFormHost = document.getElementById('svSiteFormHost');
+  var svSiteFormPort = document.getElementById('svSiteFormPort');
+  var svSiteFormSmaField = document.getElementById('svSiteFormSmaField');
+  var svSiteFormPassword = document.getElementById('svSiteFormPassword');
+  var svSiteFormChintField = document.getElementById('svSiteFormChintField');
+  var svSiteFormUnitId = document.getElementById('svSiteFormUnitId');
+  var svSiteFormTransport = document.getElementById('svSiteFormTransport');
+  var svSiteFormModel = document.getElementById('svSiteFormModel');
+  var svSiteFormRemsField = document.getElementById('svSiteFormRemsField');
+  var svSiteFormStationId = document.getElementById('svSiteFormStationId');
+  var svSiteFormMessage = document.getElementById('svSiteFormMessage');
+  var svSiteFormSave = document.getElementById('svSiteFormSave');
+  var svSiteFormCancel = document.getElementById('svSiteFormCancel');
+  function setSvSiteFormMessage(text, kind) {
+    svSiteFormMessage.textContent = text || '';
+    svSiteFormMessage.className = 'message' + (kind ? ' ' + kind : '');
+  }
+  function svSiteDefaultPort(type) {
+    if (type === 'sma_webbox') { return 80; }
+    if (type === 'hyundaiChint') { return 502; }
+    if (type === 'rems') { return 8234; }
+    return 81;
+  }
+  function svUpdateSiteFormFields() {
+    var type = svSiteFormType.value;
+    svSiteFormSmaField.className = 'sv-site-field' + (type === 'sma_webbox' ? '' : ' hidden');
+    svSiteFormChintField.className = 'sv-site-field' + (type === 'hyundaiChint' ? '' : ' hidden');
+    svSiteFormRemsField.className = 'sv-site-field' + (type === 'rems' ? '' : ' hidden');
+    svSiteFormPort.placeholder = '자동 (' + svSiteDefaultPort(type) + ')';
+  }
+  function svOpenSiteForm(site) {
+    if (!svSitesState.user) { return; }
+    var editing = !!site;
+    svSitesState.editingId = editing ? String(site.id || '') : '';
+    svSiteFormTitle.textContent = editing ? '발전소 수정' : '발전소 추가';
+    svSiteFormName.value = editing ? (site.name || '') : '';
+    svSiteFormType.value = editing && SV_SITE_TYPE_LABELS[site.type] ? site.type : 'kaco_wms';
+    svSiteFormHost.value = editing ? (site.host || '') : '';
+    svSiteFormPort.value = editing && site.port != null ? String(site.port) : '';
+    svSiteFormPassword.value = '';
+    svSiteFormPassword.placeholder = editing && site.hasPassword ? '비워 두면 기존 비밀번호 유지' : '비밀번호';
+    svSiteFormUnitId.value = editing && site.type === 'hyundaiChint' && site.unitId != null ? String(site.unitId) : '';
+    svSiteFormTransport.value = editing && site.modbusTransport === 'modbusTcp' ? 'modbusTcp' : 'rtuOverTcp';
+    svSiteFormModel.value = editing ? (site.model || '') : '';
+    svSiteFormStationId.value = editing && site.type === 'rems' && site.unitId != null ? String(site.unitId) : '';
+    svUpdateSiteFormFields();
+    setSvSiteFormMessage('', '');
+    svSiteForm.className = 'sv-site-form';
+    if (svSiteForm.scrollIntoView) { svSiteForm.scrollIntoView({ block: 'nearest' }); }
+    svSiteFormName.focus();
+  }
+  function svCloseSiteForm() {
+    svSitesState.editingId = '';
+    svSiteForm.className = 'sv-site-form hidden';
+    setSvSiteFormMessage('', '');
+  }
+  function svApplyAdminSites(data) {
+    svSitesState.sites = (data && data.sites) ? data.sites : [];
+    renderSolarviewSites();
+    if (!svSitesState.sites.length) {
+      setSvSitesMessage('이 회원은 등록한 발전소가 없습니다.', '');
+    }
+  }
+  async function svSubmitSiteForm() {
+    if (!svSitesState.user) { return; }
+    var type = svSiteFormType.value;
+    var name = (svSiteFormName.value || '').trim();
+    var host = (svSiteFormHost.value || '').trim();
+    var portText = (svSiteFormPort.value || '').trim();
+    if (!name) { setSvSiteFormMessage('발전소 이름을 입력하세요.', 'error'); svSiteFormName.focus(); return; }
+    if (!host) { setSvSiteFormMessage('호스트(DDNS 또는 공인 IP)를 입력하세요.', 'error'); svSiteFormHost.focus(); return; }
+    var site = { name: name, type: type, host: host };
+    if (portText) {
+      if (!/^[0-9]+$/.test(portText) || Number(portText) < 1 || Number(portText) > 65535) {
+        setSvSiteFormMessage('포트는 1~65535 사이 숫자여야 합니다.', 'error');
+        return;
+      }
+      site.port = parseInt(portText, 10);
+    }
+    if (type === 'sma_webbox') {
+      var password = svSiteFormPassword.value || '';
+      if (password) { site.password = password; }
+    } else if (type === 'hyundaiChint') {
+      var unitText = (svSiteFormUnitId.value || '').trim();
+      if (unitText) {
+        if (!/^[0-9]+$/.test(unitText) || Number(unitText) < 1 || Number(unitText) > 247) {
+          setSvSiteFormMessage('Unit ID는 1~247 사이 숫자여야 합니다.', 'error');
+          return;
+        }
+        site.unitId = parseInt(unitText, 10);
+      }
+      site.modbusTransport = svSiteFormTransport.value;
+      site.model = (svSiteFormModel.value || '').trim();
+    } else if (type === 'rems') {
+      var stationText = (svSiteFormStationId.value || '').trim();
+      if (stationText) {
+        if (!/^[0-9]+$/.test(stationText) || Number(stationText) < 1 || Number(stationText) > 255) {
+          setSvSiteFormMessage('국번(Station ID)은 1~255 사이 숫자여야 합니다.', 'error');
+          return;
+        }
+        site.unitId = parseInt(stationText, 10);
+      }
+    }
+    var editingId = svSitesState.editingId;
+    svSiteFormSave.disabled = true;
+    setSvSiteFormMessage('저장 중...', 'info');
+    try {
+      var payload = { username: svSitesState.user.username, site: site };
+      if (editingId) { payload.siteId = editingId; }
+      var data = await adminSolarviewPost('/admin/solarview/sites/save', payload);
+      svCloseSiteForm();
+      svApplyAdminSites(data);
+      setSvSitesMessage((editingId ? '수정했습니다: ' : '추가했습니다: ') + name, 'ok');
+    } catch (e) {
+      setSvSiteFormMessage(e.message === 'no-password' ? '관리자 비밀번호를 입력하세요.' : ('저장하지 못했습니다: ' + e.message), 'error');
+    } finally {
+      svSiteFormSave.disabled = false;
+    }
+  }
+  async function svDeleteSite(site) {
+    if (!svSitesState.user) { return; }
+    var label = site.name || site.id || '발전소';
+    if (!window.confirm(label + ' 발전소를 삭제할까요?\\n이 작업은 되돌릴 수 없습니다.')) { return; }
+    setSvSitesMessage('삭제 중...', '');
+    try {
+      var data = await adminSolarviewPost('/admin/solarview/sites/delete', { username: svSitesState.user.username, siteId: site.id });
+      if (svSitesState.editingId === site.id) { svCloseSiteForm(); }
+      svApplyAdminSites(data);
+      setSvSitesMessage('삭제했습니다: ' + label, 'ok');
+    } catch (e) {
+      setSvSitesMessage(e.message === 'no-password' ? '관리자 비밀번호를 입력하세요.' : ('삭제하지 못했습니다: ' + e.message), 'error');
+    }
+  }
+  svSitesAdd.addEventListener('click', function () { svOpenSiteForm(null); });
+  svSiteFormType.addEventListener('change', svUpdateSiteFormFields);
+  svSiteFormSave.addEventListener('click', svSubmitSiteForm);
+  svSiteFormCancel.addEventListener('click', svCloseSiteForm);
   async function openSolarviewSites(item, force) {
     svSitesState.user = item;
     svSitesState.seq += 1;
     var seq = svSitesState.seq;
     svSitesState.sites = [];
     svSitesState.cards = [];
+    svCloseSiteForm();
     svSitesTarget.textContent = '— ' + (item.displayName || '') + ' (' + (item.username || '') + ')';
     svSitesPanel.style.display = 'block';
     clearChildren(svSitesList);
@@ -3282,6 +3512,7 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
     svSitesState.user = null;
     svSitesState.sites = [];
     svSitesState.cards = [];
+    svCloseSiteForm();
     svSitesPanel.style.display = 'none';
     clearChildren(svSitesList);
     setSvSitesMessage('', '');
@@ -5676,7 +5907,7 @@ def solarview_public_info(user):
 
 
 def solarview_signup(data, now=None):
-    """솔라뷰 회원가입 — 가입 즉시 활성(관리자 승인·이용 토큰 불필요)."""
+    """솔라뷰 회원가입 — 승인 대기(active=False)로 등록(관리자 활성화 후 로그인 가능 · 이용 토큰 불필요)."""
     data = data if isinstance(data, dict) else {}
     username = normalize_account_username(data.get("username"))
     if not is_valid_account_username(username):
@@ -5701,7 +5932,7 @@ def solarview_signup(data, now=None):
         "username": username,
         "displayName": display_name,
         "passwordHash": hash_account_password(password),
-        "active": True,
+        "active": False,
         "phone": phone_raw or None,
         "termsAgreedAt": terms_agreed_at,
         "marketingAgreed": marketing_agreed,
@@ -6127,6 +6358,78 @@ def solarview_admin_sites(username):
     raw_sites = solarview_sites_list(key)
     sites = [item for item in (_admin_solarview_site_public(site) for site in raw_sites) if item]
     return solarview_public_info(user), sites
+
+
+def _admin_solarview_site_public_list(sites):
+    """관리자 응답용 발전소 목록 — 비밀번호 원문은 빠지고 SMA 는 hasPassword 만 남는다."""
+    return [item for item in (_admin_solarview_site_public(site) for site in (sites or [])) if item]
+
+
+def _admin_solarview_require_user(username):
+    key = normalize_account_username(username)
+    if not key:
+        raise SolarViewError("INVALID_REQUEST", "아이디(username)를 입력해주세요.", 400)
+    user = get_solarview_user(key)
+    if not isinstance(user, dict):
+        raise SolarViewError("USER_NOT_FOUND", status=404)
+    return key, user
+
+
+def solarview_admin_site_save(username, data):
+    """관리자 A/S용 — 회원의 발전소 1개 추가(siteId 없음) 또는 수정(siteId 있음).
+
+    회원 API 와 같은 저장·검증 경로(solarview_site_upsert → sanitize_inverter_site)를 쓴다.
+    · 수정 시 SMA WebBox 비밀번호 입력이 비어 있으면 기존에 저장된 비밀번호를 그대로 유지한다.
+    · 수정 시 이름·종류·호스트·포트나 Chint Unit ID·전송 방식, REMS 국번 입력이 비어 있으면 기존 값을 유지한다.
+    · siteId 가 있는데 그 회원의 발전소에 없으면 404 SITE_NOT_FOUND(새로 추가하지 않는다).
+    """
+    data = data if isinstance(data, dict) else {}
+    key, _user = _admin_solarview_require_user(username)
+    raw_site = data.get("site")
+    if not isinstance(raw_site, dict):
+        raw_site = {}
+    site_id = str(data.get("siteId") or data.get("site_id") or "").strip()
+    lookup_id = site_id or str(raw_site.get("id") or "").strip()
+    current = solarview_sites_list(key)
+    existing = None
+    if lookup_id:
+        for item in current:
+            if isinstance(item, dict) and item.get("id") == lookup_id:
+                existing = item
+                break
+    if site_id and existing is None:
+        raise SolarViewError("SITE_NOT_FOUND", status=404)
+    site = dict(raw_site)
+    if site_id:
+        site["id"] = site_id
+    if existing is not None:
+        for field in ("name", "type", "host", "port"):
+            if site.get(field) in (None, "") and existing.get(field) not in (None, ""):
+                site[field] = existing.get(field)
+    itype = normalize_inverter_type(site.get("type"))
+    if existing is not None and normalize_inverter_type(existing.get("type")) == itype:
+        if itype == INVERTER_TYPE_SMA and not str(site.get("password") or "").strip():
+            site["password"] = str(existing.get("password") or "")
+        if itype in (INVERTER_TYPE_CHINT, INVERTER_TYPE_REMS) and str(site.get("unitId") or "").strip() == "":
+            if existing.get("unitId") not in (None, ""):
+                site["unitId"] = existing.get("unitId")
+        if itype == INVERTER_TYPE_CHINT and not str(site.get("modbusTransport") or "").strip():
+            if existing.get("modbusTransport"):
+                site["modbusTransport"] = existing.get("modbusTransport")
+    return solarview_site_upsert(key, site)
+
+
+def solarview_admin_site_delete(username, data):
+    """관리자 A/S용 — 회원의 발전소 1개 삭제(siteId 필수 · 없으면 404 SITE_NOT_FOUND)."""
+    data = data if isinstance(data, dict) else {}
+    key, _user = _admin_solarview_require_user(username)
+    site_id = str(data.get("siteId") or data.get("site_id") or "").strip()
+    raw_site = data.get("site")
+    if not site_id and isinstance(raw_site, dict):
+        site_id = str(raw_site.get("id") or "").strip()
+    if not site_id:
+        raise SolarViewError("INVALID_REQUEST", "삭제할 발전소 ID(siteId)를 입력해주세요.", 400)
+    return solarview_site_delete(key, site_id)
 
 
 def _admin_solarview_find_site(username, data):
@@ -8066,7 +8369,7 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
     $('signupButton').disabled = true;
     setMessage($('authMessage'), '가입 중...', 'info');
     try {
-      await api('/api/solarview/auth/signup', {
+      var signupData = await api('/api/solarview/auth/signup', {
         method: 'POST',
         body: {
           username: username, password: password, name: name, phone: phone,
@@ -8075,6 +8378,18 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
       });
       $('signupPassword').value = '';
       $('signupPassword2').value = '';
+      if (signupData.pendingApproval === true || !signupData.token) {
+        // 신규 가입은 승인 대기(비활성) — 대시보드로 들어가지 않고 로그인 탭에서 안내한다.
+        $('signupUsername').value = '';
+        $('signupName').value = '';
+        $('signupPhone').value = '';
+        resetSignupTerms();
+        switchAuthTab('login');
+        $('loginUsername').value = username;
+        $('loginPassword').value = '';
+        setMessage($('authMessage'), '회원가입이 접수되었습니다. 입금 확인 및 관리자 승인 후 로그인하실 수 있습니다.', 'ok');
+        return;
+      }
       setMessage($('authMessage'), '가입이 완료되었습니다. 로그인합니다...', 'ok');
       await doLogin(username, password);
       $('signupUsername').value = '';
@@ -11154,11 +11469,13 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
                 return self._send_json({"ok": False, "error": exc.code, "message": exc.message}, exc.status)
             info = solarview_public_info(user)
             info["ok"] = True
+            # 신규 가입은 승인 대기(비활성) — 세션 토큰을 발급하지 않는다(로그인에서도 403).
             return self._send_json(
                 {
                     "ok": True,
+                    "pendingApproval": True,
                     "user": info,
-                    "message": "솔라뷰 회원가입이 완료되었습니다. 로그인해 이용할 수 있습니다.",
+                    "message": "회원가입이 접수되었습니다. 입금 확인 및 관리자 승인 후 로그인하실 수 있습니다.",
                 },
                 201,
             )
@@ -11247,7 +11564,7 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
         return self._send_json(result, 200)
 
     def _handle_admin_solarview_post(self, pathname, data, admin_password):
-        """POST /admin/solarview/(list|update|sites|query|subscription) — 관리자 비밀번호 필수."""
+        """POST /admin/solarview/(list|update|sites|sites/save|sites/delete|query|subscription) — 관리자 비밀번호 필수."""
         data = dict(data)
         provided = (self.headers.get("X-Admin-Password") or "").strip()
         if not provided:
@@ -11322,12 +11639,39 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
                 )
                 return self._send_json(info, 200)
             if pathname == ADMIN_SOLARVIEW_SITES_PATH:
-                # 회원의 저장 발전소 목록(읽기 전용) — 수정·삭제 없음
+                # 회원의 저장 발전소 목록(읽기 전용) — 목록 조회만 한다
                 info, sites = solarview_admin_sites(data.get("username"))
                 out = dict(info)
                 out["ok"] = True
                 out["count"] = len(sites)
                 out["sites"] = sites
+                return self._send_json(out, 200)
+            if pathname in (ADMIN_SOLARVIEW_SITES_SAVE_PATH, ADMIN_SOLARVIEW_SITES_DELETE_PATH):
+                # 관리자 A/S용 발전소 추가·수정(save) · 삭제(delete) — 회원 비밀번호 없이 저장
+                #  · 응답은 갱신된 목록(hasPassword 포함) — WebBox 비밀번호 원문은 내려보내지 않는다.
+                username = normalize_account_username(data.get("username"))
+                if pathname == ADMIN_SOLARVIEW_SITES_SAVE_PATH:
+                    sites = solarview_admin_site_save(username, data)
+                else:
+                    sites = solarview_admin_site_delete(username, data)
+                info = solarview_public_info(get_solarview_user(username))
+                public_sites = _admin_solarview_site_public_list(sites)
+                out = dict(info)
+                out["ok"] = True
+                out["count"] = len(public_sites)
+                out["sites"] = public_sites
+                if pathname == ADMIN_SOLARVIEW_SITES_DELETE_PATH:
+                    raw_site = data.get("site")
+                    raw_site_id = raw_site.get("id") if isinstance(raw_site, dict) else ""
+                    out["deleted"] = str(data.get("siteId") or data.get("site_id") or raw_site_id or "").strip()
+                safe_log(
+                    "POST %s username=%s count=%d" % (pathname, username, len(public_sites)),
+                    get_token_secret(),
+                    admin_password,
+                    get_key(),
+                    get_kepco_key(),
+                    get_supabase_service_key(),
+                )
                 return self._send_json(out, 200)
             if pathname == ADMIN_SOLARVIEW_QUERY_PATH:
                 # 저장된 발전소 1개의 실시간 조회 — 기존 inverter_query 그대로 재사용
