@@ -6598,7 +6598,29 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
   }
   .topbar-right { display: flex; align-items: center; gap: 10px; }
   .user-label { font-size: 13px; color: var(--text-sub); }
-  .app-main { padding: 18px 22px 40px; max-width: 1400px; margin: 0 auto; }
+  .layout { display: grid; grid-template-columns: 330px minmax(0, 1fr); gap: 18px; padding: 18px 22px 40px; max-width: 1500px; margin: 0 auto; align-items: start; }
+  .sidebar {
+    background: rgba(18, 37, 58, 0.72); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 14px; position: sticky; top: 82px; max-height: calc(100vh - 104px); display: flex; flex-direction: column;
+  }
+  .sidebar-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+  .sidebar-head h2 { font-size: 15px; margin: 0; letter-spacing: 0.1px; white-space: nowrap; }
+  .sidebar-all-btn { width: 100%; margin-bottom: 10px; justify-content: flex-start; }
+  .sidebar-all-btn.active { border-color: var(--accent); background: rgba(255, 196, 90, 0.08); color: var(--accent); }
+  .sidebar-all-btn.active:hover { background: rgba(255, 196, 90, 0.14); }
+  .site-list { display: flex; flex-direction: column; gap: 8px; overflow-y: auto; padding-right: 2px; min-height: 0; }
+  .site-item {
+    width: 100%; text-align: left; background: var(--bg-soft); border: 1px solid var(--line);
+    border-radius: 13px; padding: 8px 10px 8px 12px; color: var(--text); display: flex; align-items: center; gap: 8px;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  .site-item:hover { border-color: var(--line-strong); background: #10263c; }
+  .site-item.active { border-color: var(--accent); background: rgba(255, 196, 90, 0.08); }
+  .site-item-main { flex: 1; min-width: 0; background: transparent; border: none; color: inherit; text-align: left; padding: 3px 0; }
+  .site-item-name { font-size: 14px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .site-item-sub { font-size: 11.5px; color: var(--text-dim); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .site-item-actions { display: flex; gap: 2px; flex: 0 0 auto; }
+  .main { min-width: 0; }
   .overview-view { display: block; }
   .empty { color: var(--text-dim); font-size: 13px; line-height: 1.6; padding: 18px 6px; text-align: center; }
   .site-empty { text-align: center; padding: 64px 16px; color: var(--text-sub); }
@@ -6767,7 +6789,10 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
   }
   @media (max-width: 860px) {
     .topbar { padding: 12px 14px; }
-    .app-main { padding: 14px 14px 34px; }
+    .layout { grid-template-columns: 1fr; padding: 14px 14px 34px; gap: 14px; }
+    .sidebar { position: static; max-height: none; }
+    .site-list { flex-direction: row; overflow-x: auto; overflow-y: visible; padding-bottom: 4px; }
+    .site-item { min-width: 220px; flex: 0 0 auto; }
     .site-grid { grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
     .dash-head { align-items: flex-start; }
     .dash-actions { width: 100%; justify-content: space-between; }
@@ -6849,17 +6874,26 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
       <button type="button" id="logoutButton" class="btn ghost small">로그아웃</button>
     </div>
   </header>
-  <div class="app-main">
+  <div class="layout">
+    <aside class="sidebar" aria-label="내 발전소 목록 사이드바">
+      <div class="sidebar-head">
+        <h2>내 발전소 목록</h2>
+        <button type="button" id="addSiteButton" class="btn primary small">+ 발전소 추가</button>
+      </div>
+      <button type="button" id="sidebarOverviewButton" class="btn small ghost sidebar-all-btn active" aria-current="page">전체 발전소 보기</button>
+      <nav id="siteList" class="site-list" aria-label="발전소 목록"></nav>
+      <div id="sidebarEmpty" class="empty hidden">등록된 발전소가 없습니다.<br>발전소를 추가해 실시간 모니터링을 시작하세요.</div>
+    </aside>
+    <main class="main">
     <section id="overviewView" class="overview-view">
-      <section id="overviewBar" class="panel overview-bar" aria-label="내 발전소 목록">
+      <section id="overviewBar" class="panel overview-bar" aria-label="전체 발전소 현황">
         <div class="overview-head">
           <div>
-            <h2>내 발전소 목록</h2>
+            <h2>전체 발전소 현황</h2>
             <div id="overviewStatus" class="overview-status">—</div>
           </div>
           <div class="overview-actions">
             <button type="button" id="overviewRefresh" class="btn small">전체 상태 새로고침</button>
-            <button type="button" id="addSiteButton" class="btn primary small">+ 발전소 추가</button>
           </div>
         </div>
         <div id="overviewMessage" class="message"></div>
@@ -6942,6 +6976,7 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
           <pre id="rawLog" class="raw-log">—</pre>
         </div>
       </section>
+    </main>
   </div>
 </div>
 
@@ -7559,7 +7594,53 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
     return card;
   }
 
+  function buildSidebarItem(site) {
+    var active = site.id === state.activeSiteId;
+    var item = el('div', 'site-item' + (active ? ' active' : ''));
+    var main = el('button', 'site-item-main');
+    main.type = 'button';
+    if (active) { main.setAttribute('aria-current', 'page'); }
+    main.appendChild(el('div', 'site-item-name', site.name || '발전소'));
+    main.appendChild(el('div', 'site-item-sub', (TYPE_LABELS[site.type] || site.type) + ' · ' + siteHostText(site)));
+    main.addEventListener('click', function () { selectSite(site.id); });
+    item.appendChild(main);
+
+    var actions = el('div', 'site-item-actions');
+    var editBtn = el('button', 'icon-btn', '✎');
+    editBtn.type = 'button';
+    editBtn.title = '수정';
+    editBtn.setAttribute('aria-label', '발전소 수정');
+    editBtn.addEventListener('click', function (event) {
+      event.stopPropagation();
+      openSiteModal(site);
+    });
+    var delBtn = el('button', 'icon-btn', '🗑');
+    delBtn.type = 'button';
+    delBtn.title = '삭제';
+    delBtn.setAttribute('aria-label', '발전소 삭제');
+    delBtn.addEventListener('click', function (event) {
+      event.stopPropagation();
+      deleteSite(site);
+    });
+    actions.appendChild(editBtn);
+    actions.appendChild(delBtn);
+    item.appendChild(actions);
+    return item;
+  }
+
   function renderSiteList() {
+    var list = $('siteList');
+    clear(list);
+    state.sites.forEach(function (site) { list.appendChild(buildSidebarItem(site)); });
+    show($('sidebarEmpty'), state.sites.length === 0);
+    var allBtn = $('sidebarOverviewButton');
+    if (state.activeSiteId) {
+      allBtn.classList.remove('active');
+      allBtn.removeAttribute('aria-current');
+    } else {
+      allBtn.classList.add('active');
+      allBtn.setAttribute('aria-current', 'page');
+    }
     var grid = $('siteOverviewGrid');
     clear(grid);
     state.sites.forEach(function (site) { grid.appendChild(buildSiteCard(site)); });
@@ -7652,6 +7733,7 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
   $('addSiteButton').addEventListener('click', function () { openSiteModal(null); });
   $('emptyAddSiteButton').addEventListener('click', function () { openSiteModal(null); });
   $('backToListButton').addEventListener('click', backToOverview);
+  $('sidebarOverviewButton').addEventListener('click', backToOverview);
   $('dashSiteEditButton').addEventListener('click', function () {
     var site = findSite(state.activeSiteId);
     if (site) { openSiteModal(site); }
