@@ -6702,14 +6702,11 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
   .site-metric-value { font-size: 15px; font-weight: 800; margin-top: 3px; word-break: break-word; }
   .site-card-error { font-size: 12px; color: #ffd38a; line-height: 1.45; word-break: break-word; }
   .site-card.has-fault .site-card-error { color: #ffd6d6; }
-  .site-card-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; margin-top: auto; }
-  .site-card-hint { margin-right: auto; font-size: 11.5px; color: var(--text-dim); }
   @media (max-width: 480px) {
     .site-grid { grid-template-columns: 1fr; }
     .site-card-metrics { gap: 6px; }
     .site-metric { padding: 8px 8px; }
     .site-metric-value { font-size: 13.5px; }
-    .site-card-hint { display: none; }
     .dash-actions { flex-wrap: wrap; }
   }
 
@@ -7562,26 +7559,6 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
     if (s && s.phase === 'error') {
       card.appendChild(el('div', 'site-card-error', '연결·응답 오류 · ' + (s.error || '조회하지 못했습니다.')));
     }
-
-    var actions = el('div', 'site-card-actions');
-    actions.appendChild(el('span', 'site-card-hint', '카드를 누르면 상세 모니터링'));
-    var editBtn = el('button', 'btn small ghost', '✎ 수정');
-    editBtn.type = 'button';
-    editBtn.setAttribute('aria-label', '발전소 수정');
-    editBtn.addEventListener('click', function (event) {
-      event.stopPropagation();
-      openSiteModal(site);
-    });
-    var delBtn = el('button', 'btn small danger', '삭제');
-    delBtn.type = 'button';
-    delBtn.setAttribute('aria-label', '발전소 삭제');
-    delBtn.addEventListener('click', function (event) {
-      event.stopPropagation();
-      deleteSite(site);
-    });
-    actions.appendChild(editBtn);
-    actions.appendChild(delBtn);
-    card.appendChild(actions);
 
     card.addEventListener('click', function () { selectSite(site.id); });
     card.addEventListener('keydown', function (event) {
