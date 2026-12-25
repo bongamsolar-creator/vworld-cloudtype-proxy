@@ -2191,7 +2191,7 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
  :root { color-scheme: dark; }
  * { box-sizing: border-box; }
  body { margin:0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; background:#0b1624; color:#e8f1fb; min-height:100vh; display:flex; justify-content:center; padding:24px 14px; }
- .wrap { width:100%; max-width:880px; }
+ .wrap { width:100%; max-width:1200px; }
  h1 { font-size:22px; margin:0 0 6px; }
  p.sub { margin:0 0 18px; color:#9fb3c8; font-size:13.5px; line-height:1.5; }
  .card { background:#13253a; border:1px solid rgba(255,255,255,0.08); border-radius:16px; padding:18px; box-shadow:0 12px 30px rgba(0,0,0,0.35); }
@@ -2232,6 +2232,11 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
  .panel h3 { font-size:14px; margin:0 0 4px; color:#dbe9f8; }
  .panel h3 .hint { font-size:11.5px; color:#7f97ae; font-weight:400; }
  .table-wrap { overflow-x:auto; margin-top:8px; }
+ #svUserTable { font-size:12px; }
+ #svUserTable th, #svUserTable td { padding:6px 6px; }
+ #svUserTable th:nth-child(6) { white-space:normal; word-break:keep-all; line-height:1.25; }
+ .sv-actions { display:grid; grid-template-columns:repeat(2, max-content); gap:4px; justify-content:start; }
+ .sv-actions button { white-space:nowrap; padding:4px 8px; font-size:11.5px; line-height:1.25; border-radius:7px; }
  table { width:100%; border-collapse:collapse; font-size:12.5px; }
  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid rgba(255,255,255,0.07); white-space:nowrap; }
  th { color:#8fa7bf; font-weight:600; font-size:12px; }
@@ -2846,7 +2851,7 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
       addCell(row, item.lastLoginAt || '-', 'mono');
       var actionCell = addCell(row, '');
       var actions = document.createElement('div');
-      actions.className = 'btn-row';
+      actions.className = 'sv-actions';
       var activeBtn = document.createElement('button');
       activeBtn.textContent = item.active ? '비활성화' : '활성화';
       activeBtn.addEventListener('click', function () { toggleSolarviewUser(item); });
