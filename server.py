@@ -2353,7 +2353,7 @@ ADMIN_PAGE_HTML = """<!DOCTYPE html>
   <div id="svMessage" class="message"></div>
   <div class="panel">
     <h3>솔라뷰 회원 목록 <span class="hint">(비밀번호·세션은 표시하지 않음)</span></h3>
-    <div class="note" style="margin-top:6px;">연납 기준: 1개소 50,000원 / 추가 1개소당 45,000원 (10% 할인 고정, VAT 별도)</div>
+    <div class="note" style="margin-top:6px;">연납 기준: 계정 1개 연 50,000원 (VAT 별도 · VAT 포함 55,000원, 동일 사업주 발전소 수량 제한 없음 / 타인 발전소 대행 관리는 별도 문의)</div>
     <div class="table-wrap">
       <table id="svUserTable">
         <thead><tr><th>이름</th><th>아이디</th><th>연락처</th><th>발전소</th><th>만료일</th><th>연 요금(VAT별도)</th><th>활성</th><th>가입일</th><th>마지막 로그인</th><th>관리</th></tr></thead>
@@ -5331,9 +5331,9 @@ def _solarview_store_save(path, store):
 #    매핑을 추가하면 된다.
 #  · 만료일이 없는 회원(미설정)은 무제한(기존 회원 호환)으로 동작한다.
 #  · 만료일이 있는 회원은 그 날짜의 23:59:59(KST)까지 유효하고, 그 다음 날부터 만료된다.
-#  · 연납 요금: 1개소 50,000원 / 추가 1개소당 45,000원(10% 할인 고정), VAT 별도.
-SOLARVIEW_SUBSCRIPTION_FIRST_FEE = 50000
-SOLARVIEW_SUBSCRIPTION_ADDITIONAL_FEE = 45000
+#  · 연납 요금: 계정 1개 연 50,000원 고정(VAT 별도, VAT 포함 55,000원) — 동일 사업주 발전소는 수량 제한 없음.
+#    발전소 0개소면 0원. 타인(안전관리자·시공사 등) 소유 발전소 대행 관리는 별도 협의.
+SOLARVIEW_SUBSCRIPTION_ANNUAL_FEE = 50000
 SOLARVIEW_VAT_RATE = 0.1
 SOLARVIEW_SUBSCRIPTION_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -5372,11 +5372,11 @@ def solarview_add_years(day, years=1):
 
 
 def solarview_annual_fee_ex_vat(site_count):
-    """연납 요금(원, VAT 별도) — 1개소 50,000원, 추가 1개소당 45,000원. 0개소면 0원."""
+    """연납 요금(원, VAT 별도) — 계정 1개 연 50,000원 고정(발전소 1개소 이상 등록 시). 0개소면 0원."""
     count = int(site_count or 0)
     if count <= 0:
         return 0
-    return SOLARVIEW_SUBSCRIPTION_FIRST_FEE + (count - 1) * SOLARVIEW_SUBSCRIPTION_ADDITIONAL_FEE
+    return SOLARVIEW_SUBSCRIPTION_ANNUAL_FEE
 
 
 def solarview_annual_fee_inc_vat(ex_vat):
@@ -6598,34 +6598,17 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
   }
   .topbar-right { display: flex; align-items: center; gap: 10px; }
   .user-label { font-size: 13px; color: var(--text-sub); }
-  .layout { display: grid; grid-template-columns: 330px minmax(0, 1fr); gap: 18px; padding: 18px 22px 40px; max-width: 1500px; margin: 0 auto; align-items: start; }
-  .sidebar {
-    background: rgba(18, 37, 58, 0.72); border: 1px solid var(--line); border-radius: var(--radius);
-    padding: 14px; position: sticky; top: 82px; max-height: calc(100vh - 104px); display: flex; flex-direction: column;
-  }
-  .sidebar-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
-  .sidebar-head h2 { font-size: 15px; margin: 0; letter-spacing: 0.1px; }
-  .site-list { display: flex; flex-direction: column; gap: 8px; overflow-y: auto; padding-right: 2px; }
-  .site-item {
-    width: 100%; text-align: left; background: var(--bg-soft); border: 1px solid var(--line);
-    border-radius: 13px; padding: 11px 12px; color: var(--text); display: flex; align-items: center; gap: 10px;
-    transition: border-color 0.15s ease, background 0.15s ease;
-  }
-  .site-item:hover { border-color: var(--line-strong); background: #10263c; }
-  .site-item.active { border-color: var(--accent); background: rgba(255, 196, 90, 0.08); }
-  .site-item-main { flex: 1; min-width: 0; background: transparent; border: none; color: inherit; text-align: left; padding: 0; }
-  .site-item-name { font-size: 14px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .site-item-sub { font-size: 11.5px; color: var(--text-dim); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .site-item-actions { display: flex; gap: 2px; flex: 0 0 auto; }
+  .app-main { padding: 18px 22px 40px; max-width: 1400px; margin: 0 auto; }
+  .overview-view { display: block; }
   .empty { color: var(--text-dim); font-size: 13px; line-height: 1.6; padding: 18px 6px; text-align: center; }
-
-  .main { min-width: 0; }
-  .dash-empty { text-align: center; padding: 70px 16px; color: var(--text-sub); }
-  .dash-empty-icon { font-size: 46px; margin-bottom: 10px; }
-  .dash-empty h3 { margin: 0 0 8px; font-size: 18px; color: var(--text); }
-  .dash-empty p { margin: 0; font-size: 13.5px; line-height: 1.65; }
+  .site-empty { text-align: center; padding: 64px 16px; color: var(--text-sub); }
+  .site-empty-icon { font-size: 46px; margin-bottom: 10px; }
+  .site-empty h3 { margin: 0 0 8px; font-size: 18px; color: var(--text); }
+  .site-empty p { margin: 0 0 16px; font-size: 13.5px; line-height: 1.65; }
 
   .dashboard { display: flex; flex-direction: column; gap: 14px; }
+  .dash-back { display: flex; }
+  .back-btn { font-weight: 700; }
   .dash-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
   .dash-title h2 { margin: 0; font-size: 22px; letter-spacing: -0.2px; }
   .dash-meta { font-size: 12.5px; color: var(--text-dim); margin-top: 5px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
@@ -6665,23 +6648,47 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
   .device-row span:last-child { font-weight: 600; text-align: right; }
   .raw-log { margin: 0; background: #071220; border: 1px solid var(--line); border-radius: 11px; padding: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; color: #b9d3ea; white-space: pre-wrap; word-break: break-all; max-height: 260px; overflow: auto; line-height: 1.55; }
 
-  /* ---------- 내 발전소 전체 요약 바 (상단) ---------- */
+  /* ---------- 내 발전소 목록 (상단 헤더 · 개별 발전소 카드 그리드) ---------- */
   .overview-bar { padding: 14px 16px; margin-bottom: 14px; }
-  .overview-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
-  .overview-head h3 { margin: 0; }
+  .overview-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .overview-head h2 { margin: 0; font-size: 20px; letter-spacing: -0.2px; }
   .overview-status { font-size: 12.5px; color: var(--text-sub); margin-top: 4px; font-weight: 600; }
-  .overview-kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-  .overview-kpi { background: var(--bg-soft); border: 1px solid var(--line); border-radius: 11px; padding: 9px 11px; min-width: 0; }
+  .overview-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .overview-bar .message { margin-top: 6px; min-height: 0; }
-  .site-stats { display: flex; align-items: center; gap: 6px; margin-top: 5px; flex-wrap: wrap; }
-  .site-stats-text { font-size: 11.5px; color: var(--text-sub); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+  .overview-bar .trend-kaco-note { margin-top: 6px; }
+  .site-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
+  .site-card {
+    background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 15px 16px;
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.22); display: flex; flex-direction: column; gap: 11px; cursor: pointer;
+    transition: border-color 0.15s ease, background 0.15s ease, transform 0.05s ease;
+  }
+  .site-card:hover { border-color: var(--line-strong); background: #142a42; }
+  .site-card:active { transform: translateY(1px); }
+  .site-card:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+  .site-card.is-loading { opacity: 0.94; }
+  .site-card.has-fault { border-color: rgba(255, 122, 122, 0.75); background: rgba(255, 122, 122, 0.08); box-shadow: 0 10px 26px rgba(255, 122, 122, 0.12); }
+  .site-card.has-error { border-color: rgba(255, 196, 90, 0.55); background: rgba(255, 196, 90, 0.05); }
+  .site-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+  .site-card-title { min-width: 0; }
+  .site-card-name { font-size: 17px; font-weight: 800; letter-spacing: -0.2px; word-break: break-word; }
+  .site-card-sub { font-size: 11.5px; color: var(--text-dim); margin-top: 4px; word-break: break-all; }
+  .site-stats { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .badge.gray { background: rgba(159, 179, 200, 0.18); color: #c4d0dd; }
-  .site-item.has-fault { border-color: rgba(255, 122, 122, 0.6); background: rgba(255, 122, 122, 0.08); }
-  .site-item.has-error { border-color: rgba(159, 179, 200, 0.55); background: rgba(159, 179, 200, 0.08); }
-  .site-item.has-fault .site-stats-text, .site-item.has-error .site-stats-text { color: #ffd6d6; }
+  .site-card-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .site-metric { background: var(--bg-soft); border: 1px solid var(--line); border-radius: 11px; padding: 9px 10px; min-width: 0; }
+  .site-metric-label { font-size: 11px; color: var(--text-dim); }
+  .site-metric-value { font-size: 15px; font-weight: 800; margin-top: 3px; word-break: break-word; }
+  .site-card-error { font-size: 12px; color: #ffd38a; line-height: 1.45; word-break: break-word; }
+  .site-card.has-fault .site-card-error { color: #ffd6d6; }
+  .site-card-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; margin-top: auto; }
+  .site-card-hint { margin-right: auto; font-size: 11.5px; color: var(--text-dim); }
   @media (max-width: 480px) {
-    .overview-kpis { grid-template-columns: 1fr 1fr; }
-    .overview-kpi:last-child { grid-column: 1 / -1; }
+    .site-grid { grid-template-columns: 1fr; }
+    .site-card-metrics { gap: 6px; }
+    .site-metric { padding: 8px 8px; }
+    .site-metric-value { font-size: 13.5px; }
+    .site-card-hint { display: none; }
+    .dash-actions { flex-wrap: wrap; }
   }
 
   /* ---------- 트렌드 카드 (대시보드 상세 수치 바로 위) ---------- */
@@ -6737,6 +6744,7 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
   .terms-box input[type="checkbox"] { width: 17px; height: 17px; min-width: 17px; margin: 1px 0 0; padding: 0; border: none; background: transparent; box-shadow: none; accent-color: var(--accent); flex: 0 0 auto; }
   .terms-link { background: transparent; border: 1px solid var(--line-strong); color: var(--text-sub); border-radius: 8px; font-size: 11.5px; font-weight: 700; padding: 4px 8px; flex: 0 0 auto; }
   .terms-link:hover { color: var(--text); border-color: var(--accent); }
+  .terms-note { margin: -1px 0 6px 25px; font-size: 11.5px; color: var(--text-sub); line-height: 1.45; }
   .terms-hint { font-size: 11.5px; color: var(--text-dim); margin-top: 6px; min-height: 16px; line-height: 1.45; }
   .terms-hint.warn { color: #ffd38a; }
   .terms-doc { font-size: 13px; color: var(--text-sub); line-height: 1.65; max-height: 52vh; overflow-y: auto; }
@@ -6759,14 +6767,15 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
   }
   @media (max-width: 860px) {
     .topbar { padding: 12px 14px; }
-    .layout { grid-template-columns: 1fr; padding: 14px 14px 34px; gap: 14px; }
-    .sidebar { position: static; max-height: none; }
-    .site-list { flex-direction: row; overflow-x: auto; padding-bottom: 4px; }
-    .site-item { min-width: 220px; flex: 0 0 auto; }
+    .app-main { padding: 14px 14px 34px; }
+    .site-grid { grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
     .dash-head { align-items: flex-start; }
     .dash-actions { width: 100%; justify-content: space-between; }
     .kpi-value { font-size: 21px; }
     .user-label { max-width: 110px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  }
+  @media (max-width: 600px) {
+    .site-grid { grid-template-columns: 1fr; }
   }
   @media (max-width: 480px) {
     .kpi-grid { grid-template-columns: 1fr 1fr; gap: 9px; }
@@ -6810,6 +6819,7 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
           <label><input type="checkbox" id="termsService" class="terms-required"><span><b>[필수]</b> 이용약관 및 서비스 면책 동의</span></label>
           <button type="button" class="terms-link" data-terms="service">전문 보기</button>
         </div>
+        <div class="terms-note">현장 인터넷 회선·공유기·중계기 장애 또는 정전으로 인한 데이터 미수신·지연은 면책, 현장 장비 점검·수리·교체는 별도 유상 서비스입니다.</div>
         <div class="terms-row">
           <label><input type="checkbox" id="termsPrivacy" class="terms-required"><span><b>[필수]</b> 개인정보 수집·이용 동의</span></label>
           <button type="button" class="terms-link" data-terms="privacy">전문 보기</button>
@@ -6839,48 +6849,45 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
       <button type="button" id="logoutButton" class="btn ghost small">로그아웃</button>
     </div>
   </header>
-  <div class="layout">
-    <aside class="sidebar">
-      <div class="sidebar-head">
-        <h2>내 발전소</h2>
-        <button type="button" id="addSiteButton" class="btn primary small">+ 발전소 추가</button>
-      </div>
-      <div id="siteList" class="site-list"></div>
-      <div id="siteEmpty" class="empty hidden">등록된 발전소가 없습니다.<br>발전소를 추가해 실시간 모니터링을 시작하세요.</div>
-    </aside>
-    <main class="main">
-      <section id="overviewBar" class="panel overview-bar hidden" aria-label="내 발전소 전체 요약">
+  <div class="app-main">
+    <section id="overviewView" class="overview-view">
+      <section id="overviewBar" class="panel overview-bar" aria-label="내 발전소 목록">
         <div class="overview-head">
           <div>
-            <h3>내 발전소 전체</h3>
+            <h2>내 발전소 목록</h2>
             <div id="overviewStatus" class="overview-status">—</div>
           </div>
-          <button type="button" id="overviewRefresh" class="btn small">전체 상태 새로고침</button>
-        </div>
-        <div class="overview-kpis">
-          <div class="overview-kpi"><div class="trend-sum-label">총 현재 출력</div><div class="trend-sum-value" id="overviewPower">—</div></div>
-          <div class="overview-kpi"><div class="trend-sum-label">총 금일 발전량</div><div class="trend-sum-value" id="overviewToday">—</div></div>
-          <div class="overview-kpi"><div class="trend-sum-label">가동 현황</div><div class="trend-sum-value" id="overviewCounts">—</div></div>
+          <div class="overview-actions">
+            <button type="button" id="overviewRefresh" class="btn small">전체 상태 새로고침</button>
+            <button type="button" id="addSiteButton" class="btn primary small">+ 발전소 추가</button>
+          </div>
         </div>
         <div id="overviewMessage" class="message"></div>
         <p class="trend-kaco-note">등록된 모든 발전소를 한 번에 조회합니다(동시 3개소 · 20초 캐시). 「전체 상태 새로고침」은 캐시를 건너뛰고 다시 조회합니다.</p>
       </section>
-      <div id="dashEmpty" class="dash-empty">
-        <div class="dash-empty-icon">☀️</div>
-        <h3>발전소를 선택하세요</h3>
-        <p>왼쪽 목록에서 발전소를 선택하거나 새 발전소를 추가하면<br>실시간 발전 현황을 볼 수 있습니다.</p>
+      <div id="siteOverviewGrid" class="site-grid"></div>
+      <div id="siteEmpty" class="site-empty hidden">
+        <div class="site-empty-icon">☀️</div>
+        <h3>등록된 발전소가 없습니다</h3>
+        <p>발전소를 추가하면 발전소별 실시간 발전 현황을 볼 수 있습니다.</p>
+        <button type="button" id="emptyAddSiteButton" class="btn primary">+ 발전소 추가</button>
       </div>
-      <section id="dashboard" class="dashboard hidden">
-        <div class="dash-head">
-          <div class="dash-title">
-            <h2 id="dashSiteName"></h2>
-            <div class="dash-meta"><span id="dashSiteType" class="badge"></span><span id="dashSiteMeta"></span></div>
-          </div>
-          <div class="dash-actions">
-            <span id="dashUpdated" class="updated"></span>
-            <button type="button" id="refreshButton" class="btn primary">↻ 새로고침</button>
-          </div>
+    </section>
+    <section id="dashboard" class="dashboard hidden">
+      <div class="dash-back">
+        <button type="button" id="backToListButton" class="btn small ghost back-btn">← 전체 발전소 목록</button>
+      </div>
+      <div class="dash-head">
+        <div class="dash-title">
+          <h2 id="dashSiteName"></h2>
+          <div class="dash-meta"><span id="dashSiteType" class="badge"></span><span id="dashSiteMeta"></span></div>
         </div>
+        <div class="dash-actions">
+          <span id="dashUpdated" class="updated"></span>
+          <button type="button" id="dashSiteEditButton" class="btn small">✎ 수정</button>
+          <button type="button" id="refreshButton" class="btn primary">↻ 새로고침</button>
+        </div>
+      </div>
         <div id="dashMessage" class="message"></div>
         <div class="kpi-grid">
           <div class="kpi"><div class="kpi-label">현재 출력</div><div class="kpi-value" id="kpiPower">—</div><div class="kpi-sub" id="kpiPowerSub"></div></div>
@@ -6935,7 +6942,6 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
           <pre id="rawLog" class="raw-log">—</pre>
         </div>
       </section>
-    </main>
   </div>
 </div>
 
@@ -7034,7 +7040,10 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
         '화면에 표시되는 출력·발전량·상태 값은 회원이 등록한 인버터와 통신 중계기를 통해 수신한 참고용 데이터이며, 계량기 검침·한전 정산·발전사업 수익 정산의 공식 근거가 아닙니다.',
         '솔라뷰는 KACO·SMA·HD현대(Chint)·금비전자 등 인버터 제조사의 공식 모니터링 서비스가 아니며, 제조사와 제휴·보증 관계가 없습니다.',
         '통신 두절, 인버터 고장, DDNS·네트워크 장애, 서버 점검 등으로 데이터가 누락·지연·부정확할 수 있으며, 이로 인한 손해에 대해 아인에너지는 책임을 지지 않습니다.',
-        '회원은 등록한 발전소의 접속 정보를 적법하게 관리할 책임이 있으며, 서비스는 사전 고지 없이 변경·중단될 수 있습니다.'
+        '[현장 통신장비 면책·유상 처리] 현장 인터넷 회선·공유기·중계기 장애 또는 정전으로 인한 데이터 미수신·지연은 서비스 면책 대상이며, 현장 장비 점검·수리·교체는 별도 유상 서비스로 처리됩니다. (아인에너지가 직접 납품한 정식수입 중계기의 보증은 개별 판매 조건을 따릅니다.)',
+        '회원은 등록한 발전소의 접속 정보를 적법하게 관리할 책임이 있으며, 서비스는 사전 고지 없이 변경·중단될 수 있습니다.',
+        '[이용요금·사업주 기준] 연납 이용요금은 계정 1개당 연 50,000원(부가세 별도)으로 동일 사업주 소유 발전소는 수량 제한 없이 등록할 수 있습니다. 안전관리자·시공사 등 타인 소유 발전소를 대행 관리하는 경우 별도 협의가 필요합니다.',
+        '[환불 안내] 서비스 이용 개시 전에는 결제금액 전액을 환불합니다. 이용 개시 후 해당 이용 월의 요금은 원칙적으로 환불되지 않으며(일할 계산 없음), 연간 이용권 중도 해지 시 이용 개월 수에 해당하는 월 정가(월 5,000원, 부가세 별도 기준)를 차감한 잔액을 환불합니다.'
       ]
     },
     privacy: {
@@ -7246,8 +7255,12 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
     });
     saveToken(data.sessionToken || '');
     state.user = data;
+    state.activeSiteId = '';
+    state.requestSeq += 1;
+    state.loading = false;
     showApp();
-    await loadSites(true);
+    showOverviewView();
+    await loadSites();
   }
 
   $('tabLogin').addEventListener('click', function () { switchAuthTab('login'); });
@@ -7417,8 +7430,7 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
     resetTrendState();
     resetOverviewState();
     renderSiteList();
-    show($('dashboard'), false);
-    show($('dashEmpty'), true);
+    showOverviewView();
     renderOverview();
     switchAuthTab('login');
     showAuth('로그아웃되었습니다.', 'ok');
@@ -7426,22 +7438,22 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
 
   /* ---------------------------- 발전소 목록 ---------------------------- */
 
-  async function loadSites(autoSelect) {
+  async function loadSites() {
     var data = await api('/api/solarview/sites');
     state.sites = Array.isArray(data.sites) ? data.sites : [];
     renderSiteList();
     if (state.activeSiteId && !findSite(state.activeSiteId)) {
       state.activeSiteId = '';
     }
-    if (!state.activeSiteId && autoSelect && state.sites.length) {
-      await selectSite(state.sites[0].id);
-    } else if (state.activeSiteId) {
+    if (state.activeSiteId) {
       var active = findSite(state.activeSiteId);
+      show($('overviewView'), false);
+      show($('dashboard'), true);
       if (active) { renderDashboardHeader(active); }
     } else {
-      show($('dashboard'), false);
-      show($('dashEmpty'), true);
+      showOverviewView();
     }
+    renderOverview();
     if (state.sites.length) {
       refreshAllSites(false);
     } else {
@@ -7462,47 +7474,120 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
     return (site.host || '') + ':' + (site.port || TYPE_DEFAULT_PORT[site.type] || '');
   }
 
-  function renderSiteList() {
-    var list = $('siteList');
-    clear(list);
-    state.sites.forEach(function (site) {
-      var summary = siteSummaries[site.id];
-      var itemClass = 'site-item' + (site.id === state.activeSiteId ? ' active' : '');
-      if (summary && summary.phase === 'error') { itemClass += ' has-error'; }
-      else if (summary && summary.phase === 'done' && summary.kind === 'bad') { itemClass += ' has-fault'; }
-      var item = el('div', itemClass);
-      var main = el('button', 'site-item-main');
-      main.type = 'button';
-      main.appendChild(el('div', 'site-item-name', site.name || '발전소'));
-      var subText = (TYPE_LABELS[site.type] || site.type) + ' · ' + siteHostText(site);
-      main.appendChild(el('div', 'site-item-sub', subText));
-      main.appendChild(siteStatsLine(site));
-      main.addEventListener('click', function () { selectSite(site.id); });
-      item.appendChild(main);
+  function siteCardStatusBadge(site) {
+    var stats = el('div', 'site-stats');
+    var s = siteSummaries[site.id];
+    if (!s || s.phase === 'loading') {
+      stats.appendChild(el('span', 'badge gray', '조회 중…'));
+      return stats;
+    }
+    if (s.phase === 'error') {
+      stats.appendChild(el('span', 'badge gray', '응답없음'));
+      return stats;
+    }
+    var badgeClass = s.kind === 'bad' ? 'bad' : (s.kind === 'good' ? 'good' : 'warn');
+    stats.appendChild(el('span', 'badge ' + badgeClass, s.statusText || '상태'));
+    return stats;
+  }
 
-      var actions = el('div', 'site-item-actions');
-      var editBtn = el('button', 'icon-btn', '✎');
-      editBtn.type = 'button';
-      editBtn.title = '수정';
-      editBtn.setAttribute('aria-label', '발전소 수정');
-      editBtn.addEventListener('click', function (event) {
-        event.stopPropagation();
-        openSiteModal(site);
-      });
-      var delBtn = el('button', 'icon-btn', '🗑');
-      delBtn.type = 'button';
-      delBtn.title = '삭제';
-      delBtn.setAttribute('aria-label', '발전소 삭제');
-      delBtn.addEventListener('click', function (event) {
-        event.stopPropagation();
-        deleteSite(site);
-      });
-      actions.appendChild(editBtn);
-      actions.appendChild(delBtn);
-      item.appendChild(actions);
-      list.appendChild(item);
+  function buildSiteCard(site) {
+    var s = siteSummaries[site.id];
+    var cardClass = 'site-card';
+    if (!s || s.phase === 'loading') { cardClass += ' is-loading'; }
+    else if (s.phase === 'error') { cardClass += ' has-error'; }
+    else if (s.kind === 'bad') { cardClass += ' has-fault'; }
+    var card = el('div', cardClass);
+    card.setAttribute('role', 'button');
+    card.setAttribute('tabindex', '0');
+    card.setAttribute('aria-label', (site.name || '발전소') + ' 단독 모니터링 열기');
+
+    var head = el('div', 'site-card-head');
+    var title = el('div', 'site-card-title');
+    title.appendChild(el('div', 'site-card-name', site.name || '발전소'));
+    title.appendChild(el('div', 'site-card-sub', siteHostText(site)));
+    head.appendChild(title);
+    head.appendChild(el('span', 'badge', TYPE_LABELS[site.type] || site.type));
+    card.appendChild(head);
+
+    card.appendChild(siteCardStatusBadge(site));
+
+    var metrics = el('div', 'site-card-metrics');
+    var done = !!(s && s.phase === 'done');
+    function addMetric(label, value) {
+      var box = el('div', 'site-metric');
+      box.appendChild(el('div', 'site-metric-label', label));
+      box.appendChild(el('div', 'site-metric-value', value));
+      metrics.appendChild(box);
+    }
+    addMetric('현재 출력', done ? fmt(s.powerKw, 2) + ' kW' : '— kW');
+    addMetric('금일', done ? fmtKwh(s.todayKwh, 1) : '— kWh');
+    addMetric('누적', done ? fmtKwh(s.totalKwh, 1) : '— kWh');
+    card.appendChild(metrics);
+
+    if (s && s.phase === 'error') {
+      card.appendChild(el('div', 'site-card-error', '연결·응답 오류 · ' + (s.error || '조회하지 못했습니다.')));
+    }
+
+    var actions = el('div', 'site-card-actions');
+    actions.appendChild(el('span', 'site-card-hint', '카드를 누르면 상세 모니터링'));
+    var editBtn = el('button', 'btn small ghost', '✎ 수정');
+    editBtn.type = 'button';
+    editBtn.setAttribute('aria-label', '발전소 수정');
+    editBtn.addEventListener('click', function (event) {
+      event.stopPropagation();
+      openSiteModal(site);
     });
+    var delBtn = el('button', 'btn small danger', '삭제');
+    delBtn.type = 'button';
+    delBtn.setAttribute('aria-label', '발전소 삭제');
+    delBtn.addEventListener('click', function (event) {
+      event.stopPropagation();
+      deleteSite(site);
+    });
+    actions.appendChild(editBtn);
+    actions.appendChild(delBtn);
+    card.appendChild(actions);
+
+    card.addEventListener('click', function () { selectSite(site.id); });
+    card.addEventListener('keydown', function (event) {
+      if (event.target !== card) { return; }
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        selectSite(site.id);
+      }
+    });
+    return card;
+  }
+
+  function renderSiteList() {
+    var grid = $('siteOverviewGrid');
+    clear(grid);
+    state.sites.forEach(function (site) { grid.appendChild(buildSiteCard(site)); });
+    show(grid, state.sites.length > 0);
     show($('siteEmpty'), state.sites.length === 0);
+  }
+
+  function showOverviewView() {
+    state.activeSiteId = '';
+    show($('dashboard'), false);
+    show($('overviewView'), true);
+    renderSiteList();
+    renderOverview();
+  }
+
+  function backToOverview() {
+    state.requestSeq += 1;
+    state.loading = false;
+    state.activeSiteId = '';
+    trend.seq += 1;
+    trend.loading = false;
+    $('refreshButton').disabled = false;
+    showOverviewView();
+    scrollToTop();
+  }
+
+  function scrollToTop() {
+    try { window.scrollTo(0, 0); } catch (e) { /* 무시 */ }
   }
 
   async function deleteSite(site) {
@@ -7510,11 +7595,15 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
     try {
       await api('/api/solarview/sites?id=' + encodeURIComponent(site.id), { method: 'DELETE' });
       if (state.activeSiteId === site.id) {
+        state.requestSeq += 1;
+        state.loading = false;
+        trend.seq += 1;
+        trend.loading = false;
+        $('refreshButton').disabled = false;
         state.activeSiteId = '';
-        show($('dashboard'), false);
-        show($('dashEmpty'), true);
+        showOverviewView();
       }
-      await loadSites(false);
+      await loadSites();
     } catch (e) {
       window.alert(e.message || '발전소를 삭제하지 못했습니다.');
     }
@@ -7561,6 +7650,12 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
   }
 
   $('addSiteButton').addEventListener('click', function () { openSiteModal(null); });
+  $('emptyAddSiteButton').addEventListener('click', function () { openSiteModal(null); });
+  $('backToListButton').addEventListener('click', backToOverview);
+  $('dashSiteEditButton').addEventListener('click', function () {
+    var site = findSite(state.activeSiteId);
+    if (site) { openSiteModal(site); }
+  });
   $('siteModalClose').addEventListener('click', closeSiteModal);
   $('siteCancelButton').addEventListener('click', closeSiteModal);
   $('siteType').addEventListener('change', updateSiteTypeFields);
@@ -7617,7 +7712,7 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
     try {
       await api('/api/solarview/sites', { method: 'POST', body: { site: site } });
       closeSiteModal();
-      await loadSites(false);
+      await loadSites();
       if (state.activeSiteId) {
         var active = findSite(state.activeSiteId);
         if (active) { renderDashboardHeader(active); loadSiteData(false); }
@@ -7635,9 +7730,13 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
     var site = findSite(id);
     if (!site) { return; }
     state.activeSiteId = id;
-    renderSiteList();
-    show($('dashEmpty'), false);
+    state.requestSeq += 1;
+    state.loading = false;
+    $('refreshButton').disabled = false;
+    show($('overviewView'), false);
     show($('dashboard'), true);
+    scrollToTop();
+    renderSiteList();
     renderDashboardHeader(site);
     resetTrendForSite(site);
     await loadSiteData(false);
@@ -8370,25 +8469,7 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
     renderSnapshotTrend(site);
   });
 
-  /* ---------------------------- 내 발전소 전체 요약 바 (상단) ---------------------------- */
-
-  function siteStatsLine(site) {
-    var stats = el('div', 'site-stats');
-    var s = siteSummaries[site.id];
-    if (!s || s.phase === 'loading') {
-      stats.appendChild(el('span', 'badge gray', '조회 중…'));
-      return stats;
-    }
-    if (s.phase === 'error') {
-      stats.appendChild(el('span', 'badge gray', '응답없음'));
-      stats.appendChild(el('span', 'site-stats-text', '연결·응답 오류'));
-      return stats;
-    }
-    var badgeClass = s.kind === 'bad' ? 'bad' : (s.kind === 'good' ? 'good' : 'warn');
-    stats.appendChild(el('span', 'badge ' + badgeClass, s.statusText || '상태'));
-    stats.appendChild(el('span', 'site-stats-text', fmt(s.powerKw, 2) + ' kW · 금일 ' + fmtKwh(s.todayKwh, 1)));
-    return stats;
-  }
+  /* ---------------------------- 내 발전소 목록 (상단 헤더 · 개별 카드 요약) ---------------------------- */
 
   function siteSummaryFromKaco(result) {
     var st = result.status || {};
@@ -8483,32 +8564,16 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
   function renderOverview() {
     var bar = $('overviewBar');
     if (!bar) { return; }
-    if (!state.sites.length) {
-      show(bar, false);
-      return;
-    }
     show(bar, true);
-    var totalPower = 0;
-    var hasPower = false;
-    var totalToday = 0;
-    var hasToday = false;
-    var counts = { good: 0, bad: 0, warn: 0, error: 0 };
     var pending = 0;
     state.sites.forEach(function (site) {
       var s = siteSummaries[site.id];
-      if (!s || s.phase === 'loading') { pending += 1; return; }
-      if (s.phase === 'error') { counts.error += 1; return; }
-      if (isNum(s.powerKw)) { totalPower += Number(s.powerKw); hasPower = true; }
-      if (isNum(s.todayKwh)) { totalToday += Number(s.todayKwh); hasToday = true; }
-      if (s.kind === 'bad') { counts.bad += 1; }
-      else if (s.kind === 'warn') { counts.warn += 1; }
-      else { counts.good += 1; }
+      if (!s || s.phase === 'loading') { pending += 1; }
     });
-    $('overviewPower').textContent = (hasPower ? fmt(totalPower, 2) : '—') + ' kW';
-    $('overviewToday').textContent = hasToday ? fmtKwh(totalToday, 1) : '— kWh';
-    $('overviewCounts').textContent = '정상 ' + counts.good + ' · 고장 ' + counts.bad + ' · 주의 ' + counts.warn + ' · 오류 ' + counts.error;
-    $('overviewStatus').textContent = '전체 ' + state.sites.length + '개소' + (overview.loading ? ' · 조회 중…' : ' · 최근 집계 ' + kstTimeString());
-    $('overviewRefresh').disabled = !!overview.loading;
+    $('overviewStatus').textContent = '등록 ' + state.sites.length + '개소' + (overview.loading ? ' · 조회 중…' : (state.sites.length ? ' · 최근 조회 ' + kstTimeString() : ''));
+    $('overviewRefresh').disabled = !!overview.loading || !state.sites.length;
+    show($('siteOverviewGrid'), state.sites.length > 0);
+    show($('siteEmpty'), state.sites.length === 0);
     if (overview.loading) {
       setMessage($('overviewMessage'), '전체 발전소 상태를 조회하는 중… (남은 ' + pending + '개소)', 'info');
     } else {
@@ -9039,7 +9104,8 @@ SOLARVIEW_PAGE_HTML = r"""<!DOCTYPE html>
       var me = await api('/api/solarview/auth/me');
       state.user = me;
       showApp();
-      await loadSites(true);
+      showOverviewView();
+      await loadSites();
     } catch (e) {
       /* api() 가 401 이면 이미 로그인 화면으로 전환 */
       if (state.token) {
@@ -10409,7 +10475,7 @@ class VWorldProxyHandler(BaseHTTPRequestHandler):
                     info = solarview_public_info(item)
                     site_count = int(counts.get(info["username"], 0))
                     info["siteCount"] = site_count
-                    # 연납 요금 — 1개소 50,000원 / 추가 1개소당 45,000원(VAT 별도), 0개소면 0원
+                    # 연납 요금 — 계정 1개 연 50,000원 고정(VAT 별도), 0개소면 0원
                     annual_fee = solarview_annual_fee_ex_vat(site_count)
                     info["annualFeeExVat"] = annual_fee
                     info["annualFeeIncVat"] = solarview_annual_fee_inc_vat(annual_fee)
